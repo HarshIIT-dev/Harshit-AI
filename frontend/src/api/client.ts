@@ -1,0 +1,349 @@
+import { API_BASE_URL } from "../config";
+import type {
+  ApprovalRequest,
+  AuthResponse,
+  AuthStatus,
+  AuditEvent,
+  DashboardSummary,
+  Goal,
+  GoalStatus,
+  PaginatedResponse,
+  Plan,
+  Priority,
+  Project,
+  ProjectStatus,
+  Task,
+  TaskStatus,
+  UserProfile,
+  Workflow,
+  WorkflowDetail,
+  WorkflowEvent,
+} from "./types";
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+let inMemoryCsrfToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+function readCookie(name: string): string | null {
+  const prefix = `${name}=`;
+  const parts = document.cookie.split(";");
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return null;
+}
+
+export function setCsrfToken(token: string | null): void {
+  inMemoryCsrfToken = token;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method ?? "GET").toUpperCase();
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    const csrfToken = inMemoryCsrfToken ?? readCookie("paios_csrf");
+    if (csrfToken) {
+      headers.set("X-CSRF-Token", csrfToken);
+    }
+  }
+
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
+    method,
+    headers,
+    credentials: "include",
+  });
+
+  if (!response.ok) {
+    let message = `Request failed with status ${response.status}`;
+    try {
+      const errorBody = (await response.json()) as { detail?: string };
+      if (typeof errorBody.detail === "string" && errorBody.detail.trim()) {
+        message = errorBody.detail;
+      }
+    } catch {
+      // keep generic fallback message
+    }
+    if (response.status === 401 && path !== "/api/v1/auth/login" && path !== "/api/v1/auth/bootstrap") {
+      setCsrfToken(null);
+      unauthorizedHandler?.();
+    }
+    throw new ApiError(response.status, message);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  return (await response.json()) as T;
+}
+
+export const api = {
+  getAuthStatus: () => request<AuthStatus>("/api/v1/auth/status"),
+
+  bootstrap: async (payload: {
+    email: string;
+    display_name: string;
+    password: string;
+    bootstrap_secret?: string;
+  }): Promise<AuthResponse> => {
+    const res = await request<AuthResponse>("/api/v1/auth/bootstrap", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    setCsrfToken(res.csrf_token);
+    return res;
+  },
+
+  login: async (payload: { email: string; password: string }): Promise<AuthResponse> => {
+    const res = await request<AuthResponse>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    setCsrfToken(res.csrf_token);
+    return res;
+  },
+
+  logout: async (): Promise<void> => {
+    await request<void>("/api/v1/auth/logout", { method: "POST" });
+    setCsrfToken(null);
+  },
+
+  getMe: () => request<UserProfile>("/api/v1/auth/me"),
+
+  updateMe: (payload: {
+    display_name?: string;
+    identity_principles?: string[];
+    preferences?: Record<string, unknown>;
+  }) =>
+    request<UserProfile>("/api/v1/auth/me", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  getDashboardSummary: () => request<DashboardSummary>("/api/v1/dashboard/summary"),
+
+  listGoals: (params?: { status?: GoalStatus; limit?: number; offset?: number }) => {
+    const search = new URLSearchParams();
+    if (params?.status) search.set("status", params.status);
+    if (params?.limit) search.set("limit", String(params.limit));
+    if (params?.offset) search.set("offset", String(params.offset));
+    const qs = search.toString();
+    return request<PaginatedResponse<Goal>>(`/api/v1/goals${qs ? `?${qs}` : ""}`);
+  },
+
+  createGoal: (payload: {
+    title: string;
+    description?: string;
+    category?: string;
+    status?: GoalStatus;
+    priority?: Priority;
+    target_date?: string | null;
+    progress?: number;
+  }) =>
+    request<Goal>("/api/v1/goals", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateGoal: (
+    id: string,
+    payload: Partial<{
+      title: string;
+      description: string;
+      category: string;
+      status: GoalStatus;
+      priority: Priority;
+      target_date: string | null;
+      progress: number;
+    }>,
+  ) =>
+    request<Goal>(`/api/v1/goals/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteGoal: (id: string) =>
+    request<void>(`/api/v1/goals/${id}`, {
+      method: "DELETE",
+    }),
+
+  listProjects: (params?: { status?: ProjectStatus; limit?: number; offset?: number }) => {
+    const search = new URLSearchParams();
+    if (params?.status) search.set("status", params.status);
+    if (params?.limit) search.set("limit", String(params.limit));
+    if (params?.offset) search.set("offset", String(params.offset));
+    const qs = search.toString();
+    return request<PaginatedResponse<Project>>(`/api/v1/projects${qs ? `?${qs}` : ""}`);
+  },
+
+  createProject: (payload: {
+    name: string;
+    description?: string;
+    status?: ProjectStatus;
+    priority?: Priority;
+    goal_id?: string | null;
+    start_date?: string | null;
+    target_date?: string | null;
+  }) =>
+    request<Project>("/api/v1/projects", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateProject: (
+    id: string,
+    payload: Partial<{
+      name: string;
+      description: string;
+      status: ProjectStatus;
+      priority: Priority;
+      goal_id: string | null;
+      start_date: string | null;
+      target_date: string | null;
+    }>,
+  ) =>
+    request<Project>(`/api/v1/projects/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteProject: (id: string) =>
+    request<void>(`/api/v1/projects/${id}`, {
+      method: "DELETE",
+    }),
+
+  listTasks: (params?: {
+    status?: TaskStatus;
+    project_id?: string;
+    goal_id?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const search = new URLSearchParams();
+    if (params?.status) search.set("status", params.status);
+    if (params?.project_id) search.set("project_id", params.project_id);
+    if (params?.goal_id) search.set("goal_id", params.goal_id);
+    if (params?.limit) search.set("limit", String(params.limit));
+    if (params?.offset) search.set("offset", String(params.offset));
+    const qs = search.toString();
+    return request<PaginatedResponse<Task>>(`/api/v1/tasks${qs ? `?${qs}` : ""}`);
+  },
+
+  createTask: (payload: {
+    title: string;
+    description?: string;
+    status?: TaskStatus;
+    priority?: Priority;
+    project_id?: string | null;
+    goal_id?: string | null;
+    due_date?: string | null;
+  }) =>
+    request<Task>("/api/v1/tasks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateTask: (
+    id: string,
+    payload: Partial<{
+      title: string;
+      description: string;
+      status: TaskStatus;
+      priority: Priority;
+      project_id: string | null;
+      goal_id: string | null;
+      due_date: string | null;
+    }>,
+  ) =>
+    request<Task>(`/api/v1/tasks/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTask: (id: string) =>
+    request<void>(`/api/v1/tasks/${id}`, {
+      method: "DELETE",
+    }),
+
+  listActivity: (params?: { entity_type?: string; limit?: number; offset?: number }) => {
+    const search = new URLSearchParams();
+    if (params?.entity_type) search.set("entity_type", params.entity_type);
+    if (params?.limit) search.set("limit", String(params.limit));
+    if (params?.offset) search.set("offset", String(params.offset));
+    const qs = search.toString();
+    return request<PaginatedResponse<AuditEvent>>(`/api/v1/activity${qs ? `?${qs}` : ""}`);
+  },
+
+  submitWorkflow: (payload: { request: string; goal_id?: string | null }) =>
+    request<WorkflowDetail>("/api/v1/workflows", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listWorkflows: (params?: { state?: string; limit?: number; offset?: number }) => {
+    const search = new URLSearchParams();
+    if (params?.state) search.set("state", params.state);
+    if (params?.limit) search.set("limit", String(params.limit));
+    if (params?.offset) search.set("offset", String(params.offset));
+    const qs = search.toString();
+    return request<PaginatedResponse<Workflow>>(`/api/v1/workflows${qs ? `?${qs}` : ""}`);
+  },
+
+  getWorkflow: (id: string) => request<WorkflowDetail>(`/api/v1/workflows/${id}`),
+
+  cancelWorkflow: (id: string) =>
+    request<Workflow>(`/api/v1/workflows/${id}/cancel`, { method: "POST" }),
+
+  getWorkflowEvents: (id: string) =>
+    request<WorkflowEvent[]>(`/api/v1/workflows/${id}/events`),
+
+  getWorkflowPlan: (id: string) => request<Plan>(`/api/v1/workflows/${id}/plan`),
+
+  listWorkflowApprovals: (workflowId: string) =>
+    request<ApprovalRequest[]>(`/api/v1/workflows/${workflowId}/approvals`),
+
+  resolveWorkflowApproval: (
+    workflowId: string,
+    approvalId: string,
+    decision: "approve" | "reject",
+  ) =>
+    request<ApprovalRequest>(
+      `/api/v1/workflows/${workflowId}/approvals/${approvalId}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      },
+    ),
+
+  revokeWorkflowApproval: (workflowId: string, approvalId: string) =>
+    request<ApprovalRequest>(
+      `/api/v1/workflows/${workflowId}/approvals/${approvalId}/revoke`,
+      { method: "POST" },
+    ),
+
+  executeWorkflow: (workflowId: string) =>
+    request<WorkflowDetail>(`/api/v1/workflows/${workflowId}/execute`, {
+      method: "POST",
+    }),
+};
