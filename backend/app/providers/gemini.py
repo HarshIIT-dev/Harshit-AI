@@ -37,7 +37,7 @@ class GeminiProvider:
         self,
         *,
         api_key: str,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str = "gemini-3.5-flash-lite",
         timeout_seconds: float = 45.0,
         temperature: float = 0.2,
         max_output_tokens: int = 2048,
@@ -184,7 +184,7 @@ class GeminiProvider:
             response = self._client.models.generate_content(
                 model=self.model_name,
                 contents="Reply with OK.",
-                config=genai_types.GenerateContentConfig(max_output_tokens=16, temperature=0.0),
+                config=genai_types.GenerateContentConfig(max_output_tokens=128, temperature=0.0),
             )
             text = getattr(response, "text", None)
             if isinstance(text, str) and text.strip():

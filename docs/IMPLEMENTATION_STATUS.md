@@ -1,6 +1,6 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 4A — Google Gemini API Integration and Safe Agent Reasoning (Complete)  
+**Current Phase:** Phase 5A — Identity Architecture and Persistent Memory System Design (Design-Only Complete; Phase 4A live-validated)  
 **Last Updated:** 2026-12-11
 
 ## Completed Work
@@ -39,21 +39,25 @@
 - **Prompts & Metadata:** Centralized role prompts with untrusted-data framing (`backend/app/orchestration/prompts.py`) and Alembic migration `0005_phase4a_agent_metadata` adding `agent_runs.metadata_json`.
 - **System API & UI:** `GET /api/v1/system/provider` and `POST /api/v1/system/provider/test` (`backend/app/api/v1/system.py`) surfaced in `SettingsPage.tsx` without exposing secrets.
 
+### Phase 5A (Identity Architecture & Persistent Memory Design — Design-Only)
+- **Design Deliverables:** [PHASE_5A_MEMORY_ARCHITECTURE.md](PHASE_5A_MEMORY_ARCHITECTURE.md), [MEMORY_DATA_MODEL.md](MEMORY_DATA_MODEL.md), [MEMORY_SECURITY_AND_PRIVACY.md](MEMORY_SECURITY_AND_PRIVACY.md), [MEMORY_RETRIEVAL_DESIGN.md](MEMORY_RETRIEVAL_DESIGN.md), [MEMORY_API_DESIGN.md](MEMORY_API_DESIGN.md), [PHASE_5_ROADMAP.md](PHASE_5_ROADMAP.md), plus `ADR-009` and `ADR-010` in [DECISIONS_LOG.md](DECISIONS_LOG.md).
+- **Strict Scope:** No database tables, Alembic migrations, `pgvector`/embeddings, API routes, or frontend changes were implemented in Phase 5A.
+
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 67 passed, 1 skipped (`test_live_gemini_smoke_test`, opt-in via `PAIOS_RUN_LIVE_GEMINI_TESTS=1`) |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 67 passed, 1 skipped (`test_live_gemini_smoke_test` skipped in CI mode; **1 passed** when `PAIOS_RUN_LIVE_GEMINI_TESTS=1`) |
 | PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 13 passed against live PostgreSQL 16 (`paios_test`), including `0005_phase4a_agent_metadata` upgrade/downgrade |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests` (in `backend/`) | **Passed** — All checks passed |
 | Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 48 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
 | Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 5 passed in `src/test/App.test.tsx` (Vitest + Testing Library) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.46s |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.11s |
 
 ## Known Limitations
 
-1. **Live Gemini API call not executed in this environment:** `GEMINI_API_KEY` is unset and `PAIOS_RUN_LIVE_GEMINI_TESTS=1` was not enabled, so `test_live_gemini_smoke_test` was skipped; all Phase 4A provider tests used mocked SDK transports.
+1. **Live Gemini validation notes:** `test_live_gemini_smoke_test`, 5-role structured output validation, and a controlled `A0`/`A1` E2E workflow all passed live against `gemini-3.5-flash-lite` (`google-genai==1.75.0`). Live `A2` approval-gated execution was not separately triggered with live Gemini (covered by deterministic mock and PostgreSQL 16 suites). `gemini-3.8-flash` exhibited intermittent `503 UNAVAILABLE` and requires a larger output token budget (`test_connection()` raised to `128`).
 2. **Mock execution tools only:** Registered execution tools remain deterministic mock tools; no local worker, live web search, or external account integrations exist.
 3. **Node v26 `localStorage` experimental warning in Vitest:** `frontend/src/test/setup.ts` polyfills `globalThis.localStorage` for jsdom tests under Node 26.
 

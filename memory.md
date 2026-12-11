@@ -50,4 +50,5 @@
 ## Known Limitations & Environment Notes
 - Live **PostgreSQL 16** (`postgres:16-alpine` via `infrastructure/docker-compose.yml` on `127.0.0.1:15432`) verified with `alembic upgrade head` (`0004_phase3a_approval_ledger (head)`) and all 15 tables present.
 - Automated `pytest` suite (`51 passed`) runs against isolated temporary SQLite databases (`PRAGMA foreign_keys=ON`) per test so it never touches dev PostgreSQL data.
-- Live LLM provider, local worker, and external integrations are not implemented yet (mock provider/tools only).
+- Live LLM provider: Phase 4A integrated `GeminiProvider` (`google-genai==1.75.0`, GA `models.generate_content`, default `gemini-3.5-flash-lite`), live-validated for connectivity, all 5 agent schemas, and a controlled `A0`/`A1` E2E workflow. Local worker and external integrations are not implemented yet.
+- Phase 5A (Design-Only): Identity & persistent memory architecture designed in `docs/PHASE_5A_MEMORY_ARCHITECTURE.md`, `docs/MEMORY_DATA_MODEL.md`, `docs/MEMORY_SECURITY_AND_PRIVACY.md`, `docs/MEMORY_RETRIEVAL_DESIGN.md`, `docs/MEMORY_API_DESIGN.md`, and `docs/PHASE_5_ROADMAP.md` (`ADR-009`, `ADR-010`). No Phase 5 code/migrations implemented yet.

@@ -36,3 +36,11 @@
 ## ADR-008 — Use GA `models.generate_content` for Gemini structured output in Phase 4A
 **Decision:** Use `client.models.generate_content` with `GenerateContentConfig(response_mime_type="application/json", response_json_schema=...)` in `GeminiProvider` rather than `client.interactions.create`.
 **Reason:** Inspected `google-genai==1.75.0` and confirmed `interactions.create` emits `UserWarning: Interactions usage is experimental and may change in future versions`. The `ModelProvider` abstraction allows switching when `interactions` reaches GA.
+
+## ADR-009 — Use PostgreSQL 16 Native FTS (`TSVECTOR` + GIN) for Phase 5 Initial Memory Retrieval
+**Decision:** Use PostgreSQL 16 relational filtering + native Full-Text Search (`TSVECTOR` + GIN) with deterministic composite scoring (`fts_rank`, scope boost, provenance trust, recency decay) instead of introducing `pgvector` or an external vector database in Phase 5.
+**Reason:** Fits existing `postgres:16-alpine` infrastructure with zero new extensions/services, guarantees atomic hard-delete cascades, and avoids premature embedding infrastructure for a single-user deployment. `pgvector` can be added in a later enhancement if evaluation metrics demonstrate lexical recall gaps.
+
+## ADR-010 — Separate Memory Curator Proposals from Deterministic Backend Admission
+**Decision:** The Phase 5 Memory Curator agent may only output structured Pydantic proposals (`MemoryCurationProposal`); a deterministic backend Admission Gate enforces sensitivity screening, provenance trust hierarchy, conflict detection, and user confirmation before persistence.
+**Reason:** Prevents prompt-injected or hallucinated model outputs from silently poisoning identity/memory or storing credentials/sensitive PII.
