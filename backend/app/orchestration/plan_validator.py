@@ -1,8 +1,12 @@
 """Deterministic plan validation, capability allowlist, and cycle detection."""
 
-from collections import deque
+from __future__ import annotations
 
-from app.orchestration.agents import PlannerOutput
+from collections import deque
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.orchestration.agents import PlannerOutput
 
 MAX_PLAN_STEPS = 12
 

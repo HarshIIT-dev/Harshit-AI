@@ -23,16 +23,32 @@ class ProviderTimeoutError(RetryableProviderError):
     """Provider request exceeded configured timeout."""
 
 
+class ProviderRateLimitError(RetryableProviderError):
+    """Provider returned rate limit / quota exhaustion (HTTP 429)."""
+
+
+class ProviderAuthError(NonRetryableProviderError):
+    """Provider authentication or permission failed (HTTP 401/403)."""
+
+
+class ProviderConfigError(NonRetryableProviderError):
+    """Provider or model configuration is invalid or unsupported."""
+
+
+class ProviderBlockedError(NonRetryableProviderError):
+    """Provider blocked generation due to safety or policy filters."""
+
+
 class MalformedModelOutputError(NonRetryableProviderError):
     """Model returned invalid JSON or failed typed output schema validation."""
 
 
 class TokenUsage(BaseModel):
-    """Token accounting metadata returned by a provider."""
+    """Token accounting metadata returned by a provider (None if not reported)."""
 
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    total_tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
 
 
 class StructuredGenerationRequest(BaseModel):
@@ -52,6 +68,9 @@ class StructuredGenerationResult[T: BaseModel](BaseModel):
     model_name: str
     token_usage: TokenUsage
     latency_ms: float
+    response_status: str = "ok"
+    validation_passed: bool = True
+    correlation_id: str | None = None
 
 
 class ModelProvider(Protocol):

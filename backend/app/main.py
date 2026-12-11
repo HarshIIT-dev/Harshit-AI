@@ -14,6 +14,7 @@ from app.api.v1 import v1_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, correlation_id_ctx
 from app.db.session import create_db_engine, create_session_factory
+from app.providers.factory import build_model_provider
 
 logger = logging.getLogger("paios.api")
 
@@ -27,6 +28,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         extra={"environment": settings.app_env, "version": settings.app_version},
     )
     yield
+    provider = getattr(app.state, "model_provider", None)
+    if provider is not None and hasattr(provider, "close"):
+        provider.close()
     engine = getattr(app.state, "db_engine", None)
     if engine is not None:
         engine.dispose()
@@ -46,6 +50,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = resolved_settings
+    app.state.model_provider = build_model_provider(resolved_settings)
+    app.state.provider_test_status = None
     if resolved_settings.database_url is not None:
         engine = create_db_engine(resolved_settings.database_url.get_secret_value())
         app.state.db_engine = engine

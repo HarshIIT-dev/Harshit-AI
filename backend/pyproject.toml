@@ -17,6 +17,7 @@ dependencies = [
     "alembic>=1.14.0,<2.0.0",
     "psycopg[binary]>=3.2.0,<4.0.0",
     "argon2-cffi>=23.1.0,<26.0.0",
+    "google-genai>=1.0.0,<2.0.0",
 ]
 
 [project.optional-dependencies]
@@ -35,11 +36,14 @@ include = ["app*"]
 pythonpath = ["."]
 testpaths = ["../tests/backend"]
 addopts = "-q"
+markers = [
+    "postgres: PostgreSQL 16 integration, concurrency, and failure tests",
+]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["app", "../tests/backend"]
+src = ["app", "../tests/backend", "../tests/integration"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]

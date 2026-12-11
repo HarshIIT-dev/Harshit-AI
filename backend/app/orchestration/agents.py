@@ -1,13 +1,18 @@
 """Typed agent interfaces and bounded execution runner."""
 
+import random
+import time
 from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from app.core.logging import correlation_id_ctx
 from app.db.models import AgentRun, Workflow
+from app.orchestration.prompts import ROLE_SYSTEM_PROMPTS
 from app.orchestration.provider import (
+    MalformedModelOutputError,
     ModelProvider,
     ProviderTimeoutError,
     RetryableProviderError,
@@ -113,15 +118,6 @@ class VerifierOutput(StrictAgentOutput):
     failure_explanation: str | None = None
 
 
-_SYSTEM_PROMPTS: dict[str, str] = {
-    "orchestrator": "Classify the user request intent and summarize workflow scope.",
-    "researcher": "Gather structured evidence, separate facts from assumptions, note unknowns.",
-    "strategist": "Compare feasible options, identify risks and trade-offs, recommend safely.",
-    "planner": "Decompose the goal into ordered, verifiable steps with explicit dependencies.",
-    "verifier": "Verify actual execution output against expected output and criteria.",
-}
-
-
 def run_agent[T: StrictAgentOutput](
     db: Session,
     workflow: Workflow,
@@ -131,10 +127,12 @@ def run_agent[T: StrictAgentOutput](
     response_schema: type[T],
     provider: ModelProvider,
     user_prompt: str,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = 45.0,
     max_retries: int = 1,
+    backoff_base_seconds: float = 0.0,
 ) -> T:
     """Invoke a bounded agent role via ModelProvider and persist an AgentRun record."""
+    corr_id = correlation_id_ctx.get()
     run = AgentRun(
         workflow_id=workflow.id,
         agent_role=role,
@@ -143,47 +141,99 @@ def run_agent[T: StrictAgentOutput](
         schema_version="1.0",
         input_json=agent_input.model_dump(mode="json"),
         status="started",
+        metadata_json={"correlation_id": corr_id, "retry_count": 0},
     )
     db.add(run)
     db.flush()
 
     req = StructuredGenerationRequest(
         agent_role=role,
-        system_prompt=_SYSTEM_PROMPTS.get(role, "Execute bounded agent role."),
+        system_prompt=ROLE_SYSTEM_PROMPTS.get(role, "Execute bounded agent role."),
         user_prompt=user_prompt,
         timeout_seconds=timeout_seconds,
     )
 
     attempts = 0
+    retry_count = 0
     while True:
         attempts += 1
         try:
             result = provider.generate_structured(req, response_schema)
             run.output_json = result.output.model_dump(mode="json")
             run.token_usage_json = result.token_usage.model_dump(mode="json")
+            run.metadata_json = {
+                "correlation_id": result.correlation_id or corr_id,
+                "latency_ms": result.latency_ms,
+                "retry_count": retry_count,
+                "response_status": result.response_status,
+                "validation_passed": result.validation_passed,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
             run.status = "completed"
             run.finished_at = datetime.now(UTC)
             db.flush()
             return result.output
         except ProviderTimeoutError as exc:
             if attempts <= max_retries:
+                retry_count += 1
+                if backoff_base_seconds > 0:
+                    delay = backoff_base_seconds * (2 ** (retry_count - 1))
+                    time.sleep(delay + random.uniform(0, delay * 0.25))
                 continue
             run.status = "timed_out"
             run.error_message = str(exc)
+            run.metadata_json = {
+                "correlation_id": corr_id,
+                "retry_count": retry_count,
+                "response_status": "timed_out",
+                "validation_passed": False,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
             run.finished_at = datetime.now(UTC)
             db.flush()
             raise
         except RetryableProviderError as exc:
             if attempts <= max_retries:
+                retry_count += 1
+                if backoff_base_seconds > 0:
+                    delay = backoff_base_seconds * (2 ** (retry_count - 1))
+                    time.sleep(delay + random.uniform(0, delay * 0.25))
                 continue
             run.status = "failed"
             run.error_message = str(exc)
+            run.metadata_json = {
+                "correlation_id": corr_id,
+                "retry_count": retry_count,
+                "response_status": "error",
+                "validation_passed": False,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+            run.finished_at = datetime.now(UTC)
+            db.flush()
+            raise
+        except MalformedModelOutputError as exc:
+            run.status = "failed"
+            run.error_message = str(exc)
+            run.metadata_json = {
+                "correlation_id": corr_id,
+                "retry_count": retry_count,
+                "response_status": "malformed_output",
+                "validation_passed": False,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
             run.finished_at = datetime.now(UTC)
             db.flush()
             raise
         except Exception as exc:
             run.status = "failed"
             run.error_message = str(exc)
+            run.metadata_json = {
+                "correlation_id": corr_id,
+                "retry_count": retry_count,
+                "response_status": "error",
+                "validation_passed": False,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
             run.finished_at = datetime.now(UTC)
             db.flush()
             raise

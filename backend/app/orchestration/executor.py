@@ -148,11 +148,11 @@ def execute_plan_step(
         input_payload_hash=payload_hash,
         status="started",
     )
-    db.add(record)
     try:
-        db.flush()
+        with db.begin_nested():
+            db.add(record)
+            db.flush()
     except IntegrityError as exc:
-        db.rollback()
         raise DuplicateExecutionError(
             f"Concurrent duplicate execution prevented for step '{step.step_key}'."
         ) from exc

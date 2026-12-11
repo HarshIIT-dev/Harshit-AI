@@ -38,6 +38,7 @@ from app.orchestration.executor import (
 )
 from app.orchestration.plan_validator import validate_proposed_plan
 from app.orchestration.policy import compute_step_payload_hash, evaluate_step_policy
+from app.orchestration.prompts import build_untrusted_user_prompt
 from app.orchestration.provider import DeterministicMockProvider, ModelProvider, ProviderError
 from app.orchestration.state_machine import (
     TERMINAL_STATES,
@@ -136,7 +137,7 @@ def create_and_run_workflow(
             ),
             response_schema=OrchestratorClassifyOutput,
             provider=active_provider,
-            user_prompt=workflow.original_request,
+            user_prompt=build_untrusted_user_prompt(user_request=workflow.original_request),
         )
     except ProviderError as exc:
         return _fail_workflow(db, workflow, reason=str(exc), error_class=type(exc).__name__)
@@ -163,7 +164,7 @@ def create_and_run_workflow(
             ),
             response_schema=ResearcherOutput,
             provider=active_provider,
-            user_prompt=workflow.original_request,
+            user_prompt=build_untrusted_user_prompt(user_request=workflow.original_request),
         )
 
         recommendation = "Proceed safely."
@@ -180,7 +181,10 @@ def create_and_run_workflow(
                 ),
                 response_schema=StrategistOutput,
                 provider=active_provider,
-                user_prompt=workflow.original_request,
+                user_prompt=build_untrusted_user_prompt(
+                    user_request=workflow.original_request,
+                    context_data={"research_findings": research.findings},
+                ),
             )
             recommendation = strategy.recommendation
 
@@ -196,7 +200,10 @@ def create_and_run_workflow(
             ),
             response_schema=PlannerOutput,
             provider=active_provider,
-            user_prompt=workflow.original_request,
+            user_prompt=build_untrusted_user_prompt(
+                user_request=workflow.original_request,
+                context_data={"recommendation": recommendation},
+            ),
         )
     except ProviderError as exc:
         return _fail_workflow(db, workflow, reason=str(exc), error_class=type(exc).__name__)
@@ -455,7 +462,11 @@ def execute_ready_workflow(
                 ),
                 response_schema=VerifierOutput,
                 provider=active_provider,
-                user_prompt=f"Verify step {step.step_key}: {step.verification_criteria}",
+                user_prompt=build_untrusted_user_prompt(
+                    user_request=f"Verify step {step.step_key}: {step.verification_criteria}",
+                    context_data={"expected_output": step.expected_output},
+                    tool_output=dict(exec_rec.output_json or {}),
+                ),
             )
         except ProviderError as exc:
             return _fail_workflow(db, workflow, reason=str(exc), error_class=type(exc).__name__)

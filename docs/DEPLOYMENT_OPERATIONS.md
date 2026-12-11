@@ -2,7 +2,7 @@
 
 ## 1. Environments
 - `dev`: local development with mock model/tools.
-- `test`: automated integration and security testing.
+- `test`: automated unit tests (isolated SQLite) and PostgreSQL 16 integration/concurrency tests against dedicated `paios_test` database (`pytest -c pyproject.toml ../tests/integration -v -m postgres`).
 - `pilot`: single-user controlled deployment, low-risk capabilities only.
 - `prod`: only after release gates and recovery drills pass.
 

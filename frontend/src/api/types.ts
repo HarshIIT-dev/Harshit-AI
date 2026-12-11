@@ -222,3 +222,12 @@ export interface WorkflowDetail extends Workflow {
   execution_records: ExecutionRecord[];
   verification_records: VerificationRecord[];
 }
+
+export interface ProviderStatus {
+  provider: string;
+  model: string;
+  configured: boolean;
+  last_test_ok: boolean | null;
+  last_test_message: string | null;
+  last_tested_at: string | null;
+}

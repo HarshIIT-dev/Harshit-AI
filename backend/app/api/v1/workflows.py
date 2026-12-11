@@ -3,7 +3,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -49,6 +49,7 @@ router = APIRouter(prefix="/workflows", tags=["workflows"])
 )
 def submit_workflow(
     payload: WorkflowCreateRequest,
+    request: Request,
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> WorkflowDetailResponse:
@@ -63,11 +64,13 @@ def submit_workflow(
                 detail="Associated goal not found.",
             )
 
+    provider = getattr(request.app.state, "model_provider", None)
     workflow = create_and_run_workflow(
         db,
         user=user,
         original_request=payload.request,
         goal_id=payload.goal_id,
+        provider=provider,
     )
     db.flush()
 
@@ -354,6 +357,7 @@ def revoke_workflow_approval(
 )
 def execute_workflow_endpoint(
     workflow_id: uuid.UUID,
+    request: Request,
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> WorkflowDetailResponse:
@@ -364,8 +368,9 @@ def execute_workflow_endpoint(
     if workflow is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found.")
 
+    provider = getattr(request.app.state, "model_provider", None)
     try:
-        execute_ready_workflow(db, workflow=workflow, user=user)
+        execute_ready_workflow(db, workflow=workflow, user=user, provider=provider)
     except (
         InvalidStateTransitionError,
         ConcurrentWorkflowModificationError,

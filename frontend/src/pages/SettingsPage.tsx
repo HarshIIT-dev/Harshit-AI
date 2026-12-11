@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, api } from "../api/client";
-import type { UserProfile } from "../api/types";
+import type { ProviderStatus, UserProfile } from "../api/types";
 
 interface SettingsPageProps {
   user: UserProfile;
@@ -21,6 +21,30 @@ export function SettingsPage({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
+  const [testingProvider, setTestingProvider] = useState(false);
+
+  useEffect(() => {
+    void api
+      .getProviderStatus()
+      .then(setProviderStatus)
+      .catch(() => {
+        // non-blocking status fetch
+      });
+  }, []);
+
+  async function handleTestProvider() {
+    setTestingProvider(true);
+    setError(null);
+    try {
+      const updated = await api.testProviderConnection();
+      setProviderStatus(updated);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to test model provider.");
+    } finally {
+      setTestingProvider(false);
+    }
+  }
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -107,6 +131,41 @@ export function SettingsPage({
           <button type="button" className="btn" onClick={onToggleTheme}>
             Switch to {theme === "dark" ? "light" : "dark"} theme
           </button>
+
+          <hr style={{ borderColor: "var(--border)", margin: "1.5rem 0" }} />
+
+          <h2 style={{ marginTop: 0 }}>Model Provider</h2>
+          {!providerStatus ? (
+            <p className="muted">Loading provider status...</p>
+          ) : (
+            <div>
+              <p className="muted" style={{ marginBottom: "0.4rem" }}>
+                Provider: <strong>{providerStatus.provider}</strong> ({providerStatus.model})
+              </p>
+              <p className="muted" style={{ marginTop: 0, marginBottom: "0.75rem" }}>
+                Configuration:{" "}
+                <span className={providerStatus.configured ? "badge badge-success" : "badge badge-danger"}>
+                  {providerStatus.configured ? "Complete" : "Incomplete"}
+                </span>
+              </p>
+              {providerStatus.last_test_message && (
+                <p
+                  className={providerStatus.last_test_ok ? "alert-success" : "alert-error"}
+                  style={{ fontSize: "0.85rem" }}
+                >
+                  {providerStatus.last_test_message}
+                </p>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={testingProvider}
+                onClick={() => void handleTestProvider()}
+              >
+                {testingProvider ? "Testing connection..." : "Test Connection"}
+              </button>
+            </div>
+          )}
         </section>
       </div>
     </div>

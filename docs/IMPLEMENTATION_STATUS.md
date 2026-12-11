@@ -1,7 +1,7 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 3A — Human Approval and Controlled Execution (Complete)  
-**Last Updated:** 2026-12-10
+**Current Phase:** Phase 4A — Google Gemini API Integration and Safe Agent Reasoning (Complete)  
+**Last Updated:** 2026-12-11
 
 ## Completed Work
 
@@ -26,27 +26,37 @@
 - **Frontend Dashboard (`frontend/src/`):**
   - Typed API client (`src/api/client.ts`, `src/api/types.ts`) with cookie credentials and automatic `X-CSRF-Token` header injection.
   - Dark & light theme support, responsive sidebar layout, confirmation dialog for destructive actions.
-  - All 8 required views: First-Run Setup, Login, Dashboard, Goals, Projects, Tasks, Activity History, Settings & Profile.
+  - All core views: First-Run Setup, Login, Dashboard, Goals, Projects, Tasks, Workflows, Activity History, Settings & Profile.
+
+### Phases 1.1 – 3B (Hardening, Orchestration, Human Approval, PostgreSQL 16)
+- **Phase 1.1:** Security hardening, database-backed login rate limiter (`DatabaseLoginRateLimiter`), ownership isolation audit.
+- **Phase 2 & 2.1:** Deterministic workflow state machine, typed agent contracts, authoritative tool manifest, deterministic policy engine, plan validator, mock tool executor, and security audit.
+- **Phase 3A:** Human approval lifecycle (`PENDING`, `APPROVED`, `REJECTED`, `EXPIRED`, `REVOKED`, `CONSUMED`), payload hash verification, execution ledger, and explicit execution endpoint.
+- **Phase 3B:** Live PostgreSQL 16 integration, concurrency, failure/recovery, and E2E validation (`paios_test`).
+
+### Phase 4A (Google Gemini API Integration & Safe Agent Reasoning)
+- **Provider & Config:** `GeminiProvider` (`backend/app/providers/gemini.py`) using `google-genai==1.75.0` GA `client.models.generate_content` with structured JSON output (`response_mime_type="application/json"`, `response_json_schema`), bounded exponential-backoff retries, error classification, and startup validation (`PAIOS_MODEL_PROVIDER=mock|gemini`).
+- **Prompts & Metadata:** Centralized role prompts with untrusted-data framing (`backend/app/orchestration/prompts.py`) and Alembic migration `0005_phase4a_agent_metadata` adding `agent_runs.metadata_json`.
+- **System API & UI:** `GET /api/v1/system/provider` and `POST /api/v1/system/provider/test` (`backend/app/api/v1/system.py`) surfaced in `SettingsPage.tsx` without exposing secrets.
 
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend tests | `.\.venv\Scripts\python.exe -m pytest -v` (in `backend/`) | **Passed** — 51 passed (including 6 Phase 3A approval lifecycle, execution ledger, and isolation tests) |
-| Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests/backend` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 41 source files |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 67 passed, 1 skipped (`test_live_gemini_smoke_test`, opt-in via `PAIOS_RUN_LIVE_GEMINI_TESTS=1`) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 13 passed against live PostgreSQL 16 (`paios_test`), including `0005_phase4a_agent_metadata` upgrade/downgrade |
+| Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests` (in `backend/`) | **Passed** — All checks passed |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 48 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
 | Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 5 passed in `src/test/App.test.tsx` (Vitest + Testing Library) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/` in 1.43s |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.46s |
 
 ## Known Limitations
 
-1. **Automated `pytest` suite uses isolated SQLite:** `tests/backend/conftest.py` creates isolated temporary SQLite databases (`PRAGMA foreign_keys=ON`) per test so it never mutates your development PostgreSQL data. Live **PostgreSQL 16** (`postgres:16-alpine` on `127.0.0.1:15432`) has now been verified for all Alembic migrations (`0001` through `0004_phase3a_approval_ledger (head)`) and all 15 tables.
-2. **In-memory login rate limiter:** Replaced in Phase 1.1 with `DatabaseLoginRateLimiter` backed by `audit_events`.
+1. **Live Gemini API call not executed in this environment:** `GEMINI_API_KEY` is unset and `PAIOS_RUN_LIVE_GEMINI_TESTS=1` was not enabled, so `test_live_gemini_smoke_test` was skipped; all Phase 4A provider tests used mocked SDK transports.
+2. **Mock execution tools only:** Registered execution tools remain deterministic mock tools; no local worker, live web search, or external account integrations exist.
 3. **Node v26 `localStorage` experimental warning in Vitest:** `frontend/src/test/setup.ts` polyfills `globalThis.localStorage` for jsdom tests under Node 26.
 
 ## Recommended Next Step
 
-Proceed to **Phase 2 — Orchestration Vertical Slice** (`docs/IMPLEMENTATION_ROADMAP.md`) after reviewing and approving Phase 1:
-1. Resolve open questions for Phase 2 in `docs/OPEN_QUESTIONS.md` (model provider, orchestration choice: LangGraph vs explicit state machine).
-2. Implement workflow state machine, typed agent schemas, Researcher/Planner/Verifier roles, and mock provider tests.
+Review and approve **Phase 4A**, optionally run the opt-in live Gemini smoke test (`PAIOS_RUN_LIVE_GEMINI_TESTS=1`) with a valid `GEMINI_API_KEY`, and then proceed to the next approved phase.

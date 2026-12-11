@@ -32,3 +32,7 @@
 ## ADR-007 — Defer unrestricted browser and shell tools
 **Decision:** Do not expose arbitrary browser automation or shell execution in first release.
 **Reason:** Large attack surface and difficult-to-bound side effects.
+
+## ADR-008 — Use GA `models.generate_content` for Gemini structured output in Phase 4A
+**Decision:** Use `client.models.generate_content` with `GenerateContentConfig(response_mime_type="application/json", response_json_schema=...)` in `GeminiProvider` rather than `client.interactions.create`.
+**Reason:** Inspected `google-genai==1.75.0` and confirmed `interactions.create` emits `UserWarning: Interactions usage is experimental and may change in future versions`. The `ModelProvider` abstraction allows switching when `interactions` reaches GA.

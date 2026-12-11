@@ -8,8 +8,10 @@
 - **Phase 1.1 (Independent Security Audit & Hardening):** Complete.
 - **Phase 2 (Intelligence & Orchestration Engine):** Complete.
 - **Phase 2.1 (Orchestration Security & Reliability Audit):** Complete.
-- **Phase 3A (Human Approval & Controlled Execution):** Complete & verified (2026-12-10). See `docs/PHASE_3A_APPROVAL_AND_EXECUTION.md`.
-- **Next:** Phase 3B / Phase 4 — Workspace-scoped local worker & real tool adapters (after human review).
+- **Phase 3A (Human Approval & Controlled Execution):** Complete.
+- **Phase 3B (PostgreSQL Integration & Concurrency Validation):** Complete.
+- **Phase 4A (Google Gemini API Integration & Safe Agent Reasoning):** Complete & verified with mocked `google-genai` transport (2026-12-11). See `docs/PHASE_4A_GEMINI_INTEGRATION.md`.
+- **Next:** Human review & optional live Gemini smoke test (`PAIOS_RUN_LIVE_GEMINI_TESTS=1`), then Phase 4B / local worker.
 
 ## Approved Architecture Summary (from `docs/`)
 - **Style:** Modular monolith control plane + separate worker processes (`ADR-001`).
@@ -39,9 +41,10 @@
 - Tests (`tests/backend/`): `conftest.py`, `test_health.py`, `test_config.py`, `test_logging.py`, `test_migrations_and_db.py`, `test_auth.py`, `test_api_crud.py`
 
 ## Verified Commands
-- Backend tests: `cd backend; .\.venv\Scripts\python.exe -m pytest -v` (**51 passed**)
-- Backend lint: `cd backend; .\.venv\Scripts\ruff.exe check app ../tests/backend` (**passed**)
-- Backend types: `cd backend; .\.venv\Scripts\mypy.exe app` (**43 source files, 0 errors**)
+- Backend unit & eval tests: `cd backend; .\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (**67 passed, 1 skipped**)
+- PostgreSQL 16 integration tests: `cd backend; .\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (**13 passed** on `paios_test`)
+- Backend lint: `cd backend; .\.venv\Scripts\ruff.exe check app ../tests` (**passed**)
+- Backend types: `cd backend; .\.venv\Scripts\mypy.exe app` (**48 source files, 0 errors**)
 - Frontend: `cd frontend; npm run typecheck; npm test; npm run build` (**typecheck 0 errors, 5/5 Vitest passed, Vite build succeeded**)
 
 ## Known Limitations & Environment Notes

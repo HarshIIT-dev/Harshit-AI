@@ -12,6 +12,7 @@ import type {
   Priority,
   Project,
   ProjectStatus,
+  ProviderStatus,
   Task,
   TaskStatus,
   UserProfile,
@@ -346,4 +347,9 @@ export const api = {
     request<WorkflowDetail>(`/api/v1/workflows/${workflowId}/execute`, {
       method: "POST",
     }),
+
+  getProviderStatus: () => request<ProviderStatus>("/api/v1/system/provider"),
+
+  testProviderConnection: () =>
+    request<ProviderStatus>("/api/v1/system/provider/test", { method: "POST" }),
 };
