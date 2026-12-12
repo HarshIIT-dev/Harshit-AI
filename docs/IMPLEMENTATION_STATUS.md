@@ -1,6 +1,6 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 5A — Identity Architecture and Persistent Memory System Design (Design-Only Complete; Phase 4A live-validated)  
+**Current Phase:** Phase 5B — Core Identity and Persistent Memory Data Layer (Complete; pending human review)  
 **Last Updated:** 2026-12-11
 
 ## Completed Work
@@ -43,17 +43,22 @@
 - **Design Deliverables:** [PHASE_5A_MEMORY_ARCHITECTURE.md](PHASE_5A_MEMORY_ARCHITECTURE.md), [MEMORY_DATA_MODEL.md](MEMORY_DATA_MODEL.md), [MEMORY_SECURITY_AND_PRIVACY.md](MEMORY_SECURITY_AND_PRIVACY.md), [MEMORY_RETRIEVAL_DESIGN.md](MEMORY_RETRIEVAL_DESIGN.md), [MEMORY_API_DESIGN.md](MEMORY_API_DESIGN.md), [PHASE_5_ROADMAP.md](PHASE_5_ROADMAP.md), plus `ADR-009` and `ADR-010` in [DECISIONS_LOG.md](DECISIONS_LOG.md).
 - **Strict Scope:** No database tables, Alembic migrations, `pgvector`/embeddings, API routes, or frontend changes were implemented in Phase 5A.
 
+### Phase 5B (Core Identity & Persistent Memory Data Layer)
+- **Models & Migration (`0006_phase5b_memory_persistence`):** Added `identity_profiles`, `goal_milestones`, `project_contexts`, `project_decisions`, `memory_items`, `memory_revisions`, `memory_relationships`, `memory_access_logs`, and `memory_feedback` in [models.py](file:///d:/Harshit%20AI/backend/app/db/models.py) with composite `(id, user_id)` FKs, check constraints, and immutable `MemoryRevision` protection.
+- **Internal Persistence Service:** Implemented owner-scoped, optimistically concurrent operations in [memory.py](file:///d:/Harshit%20AI/backend/app/services/memory.py) (no public memory APIs, Curator, or retrieval ranking yet).
+- **Documentation:** Created [PHASE_5B_MEMORY_PERSISTENCE.md](PHASE_5B_MEMORY_PERSISTENCE.md).
+
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 67 passed, 1 skipped (`test_live_gemini_smoke_test` skipped in CI mode; **1 passed** when `PAIOS_RUN_LIVE_GEMINI_TESTS=1`) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 13 passed against live PostgreSQL 16 (`paios_test`), including `0005_phase4a_agent_metadata` upgrade/downgrade |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 71 passed, 1 skipped (`test_live_gemini_smoke_test`, opt-in) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 15 passed against live PostgreSQL 16 (`paios_test`), including `0006_phase5b_memory_persistence` upgrade/downgrade |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 48 source files |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 49 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
 | Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 5 passed in `src/test/App.test.tsx` (Vitest + Testing Library) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.11s |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.13s |
 
 ## Known Limitations
 

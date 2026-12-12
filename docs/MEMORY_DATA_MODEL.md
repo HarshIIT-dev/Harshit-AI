@@ -1,6 +1,6 @@
 # PAIOS Phase 5A — Memory & Identity Data Model Design
 
-**Status:** Design-Only Specification (Phase 5A — No Alembic migrations created yet)  
+**Status:** Phase 5B Implemented (`0006_phase5b_memory_persistence`); `search_vector` (`TSVECTOR` + GIN) deferred to Phase 5D  
 **Target Database:** PostgreSQL 16 (with SQLAlchemy 2.x ORM compatibility for isolated SQLite unit tests)
 
 ---

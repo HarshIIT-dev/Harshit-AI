@@ -27,7 +27,7 @@ def test_pg_fresh_migration_downgrade_and_reupgrade(pg_clean_db: str) -> None:
     try:
         with engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0005_phase4a_agent_metadata"
+            assert rev == "0006_phase5b_memory_persistence"
             tables = {
                 row[0]
                 for row in conn.execute(
@@ -52,6 +52,15 @@ def test_pg_fresh_migration_downgrade_and_reupgrade(pg_clean_db: str) -> None:
                 "execution_records",
                 "verification_records",
                 "approval_requests",
+                "identity_profiles",
+                "goal_milestones",
+                "project_contexts",
+                "project_decisions",
+                "memory_items",
+                "memory_revisions",
+                "memory_relationships",
+                "memory_access_logs",
+                "memory_feedback",
                 "alembic_version",
             }.issubset(tables)
     finally:

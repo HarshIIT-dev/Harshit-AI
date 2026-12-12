@@ -23,6 +23,17 @@ Use PostgreSQL as the system of record. UUID primary keys. UTC timestamps. JSONB
 13. **`verification_records`**: `id (UUID PK), workflow_id (FK -> workflows.id CASCADE), plan_step_id (FK -> plan_steps.id CASCADE), expected_result, actual_result, status, evidence_json, failure_explanation, verified_at`
 14. **`approval_requests`**: `id (UUID PK), workflow_id (FK -> workflows.id CASCADE), plan_id (FK -> plans.id CASCADE), plan_step_id (FK -> plan_steps.id CASCADE), user_id (FK -> users.id CASCADE), capability, risk_class, action_payload_json, payload_hash, reason, status (PENDING|APPROVED|REJECTED|EXPIRED|REVOKED|CONSUMED), decision, decided_by_user_id, expires_at, created_at, resolved_at, revoked_at, consumed_at`
 
+### Phase 5B implemented tables (Alembic `0006_phase5b_memory_persistence`)
+15. **`identity_profiles`**: Versioned user identity snapshots (`user_id`, `version`, `is_active` partial unique index, `preferred_name`, `background_summary`, `skills_json`, `principles_json`, `preferences_json`, `constraints_json`, `reserved_decisions_json`).
+16. **`goal_milestones`**: Ordered milestones extending `goals` with composite FK `(goal_id, user_id)`.
+17. **`project_contexts`**: Optimistically versioned project architecture/stack/blockers/next-actions extending `projects` with composite FK `(project_id, user_id)`.
+18. **`project_decisions`**: Project-level architecture decisions with composite FK `(project_id, user_id)`.
+19. **`memory_items`**: Owner-scoped persistent memories (`category`, `provenance_type`, `source_trust`, `confidence`, `confirmation_status`, `status`, `revision_number`, `expires_at` required for `working`).
+20. **`memory_revisions`**: Immutable historical revision records with composite FK `(memory_id, user_id)`.
+21. **`memory_relationships`**: Directed links (`related_to|derived_from|contradicts|supersedes|belongs_to_project|supports_goal`) with dual composite FKs enforcing same-user isolation.
+22. **`memory_access_logs`**: Content-free operation log (`retrieval|creation|update|confirmation|archive|deletion|feedback`).
+23. **`memory_feedback`**: User feedback (`correct|incorrect|outdated|not_useful|do_not_use`) with composite FK `(memory_id, user_id)`.
+
 ## Planned tables (Phase 3+)
 ### identity_profiles (Phase 5)
 `id, user_id, version, principles_json, preferences_json, constraints_json, reserved_decisions_json, created_at, updated_at`

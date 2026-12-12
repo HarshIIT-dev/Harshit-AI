@@ -5,17 +5,22 @@ from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
+    Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     Uuid,
+    event,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -120,6 +125,7 @@ class Goal(Base):
             "priority IN ('low', 'medium', 'high', 'critical')",
             name="goal_priority",
         ),
+        UniqueConstraint("id", "user_id", name="uq_goals_id_user"),
         Index("ix_goals_user_status", "user_id", "status"),
     )
 
@@ -162,6 +168,7 @@ class Project(Base):
             "priority IN ('low', 'medium', 'high', 'critical')",
             name="project_priority",
         ),
+        UniqueConstraint("id", "user_id", name="uq_projects_id_user"),
         Index("ix_projects_user_status", "user_id", "status"),
     )
 
@@ -288,6 +295,7 @@ class Workflow(Base):
             "'RUNNING', 'VERIFYING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED')",
             name="workflow_state",
         ),
+        UniqueConstraint("id", "user_id", name="uq_workflows_id_user"),
         Index("ix_workflows_user_state", "user_id", "state"),
     )
 
@@ -560,4 +568,417 @@ class ApprovalRequest(Base):
             "status IN ('PENDING', 'APPROVED', 'REJECTED', 'EXPIRED', 'REVOKED', 'CONSUMED')",
             name="approval_request_status",
         ),
+    )
+
+
+class ImmutableRevisionError(ValueError):
+    """Raised when code attempts to mutate a historical MemoryRevision row."""
+
+
+class IdentityProfile(Base):
+    """Versioned snapshot of a user's identity principles, preferences, and constraints."""
+
+    __tablename__ = "identity_profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    preferred_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    background_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    skills_json: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
+    principles_json: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
+    preferences_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    constraints_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    reserved_decisions_json: Mapped[list[str]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="identity_profile_version_positive"),
+        UniqueConstraint("user_id", "version", name="uq_identity_profiles_user_version"),
+        Index(
+            "ix_identity_profiles_one_active_per_user",
+            "user_id",
+            unique=True,
+            sqlite_where=text("is_active = 1"),
+            postgresql_where=text("is_active = true"),
+        ),
+        Index("ix_identity_profiles_user_active", "user_id", "is_active"),
+    )
+
+
+class GoalMilestone(Base):
+    """Ordered milestone extending an existing user-owned Goal."""
+
+    __tablename__ = "goal_milestones"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    goal_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    target_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["goal_id", "user_id"],
+            ["goals.id", "goals.user_id"],
+            ondelete="CASCADE",
+            name="fk_goal_milestones_goal_user",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'in_progress', 'completed', 'skipped')",
+            name="goal_milestone_status",
+        ),
+        CheckConstraint("position >= 0", name="goal_milestone_position_non_negative"),
+        Index("ix_goal_milestones_goal_position", "goal_id", "position"),
+        Index("ix_goal_milestones_user", "user_id"),
+    )
+
+
+class ProjectContext(Base):
+    """Structured architecture and execution context extending an existing Project."""
+
+    __tablename__ = "project_contexts"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, unique=True)
+    architecture_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    technology_stack_json: Mapped[list[str]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    current_status: Mapped[str] = mapped_column(String(64), nullable=False, default="active")
+    current_blockers_json: Mapped[list[str]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    next_actions_json: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
+    context_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "user_id"],
+            ["projects.id", "projects.user_id"],
+            ondelete="CASCADE",
+            name="fk_project_contexts_project_user",
+        ),
+        CheckConstraint("context_version >= 1", name="project_context_version_positive"),
+        Index("ix_project_contexts_user_project", "user_id", "project_id"),
+    )
+
+
+class ProjectDecision(Base):
+    """Recorded project-level architecture or design decision (never grants permissions)."""
+
+    __tablename__ = "project_decisions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    rationale: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    alternatives_considered_json: Mapped[list[str]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="accepted")
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "user_id"],
+            ["projects.id", "projects.user_id"],
+            ondelete="CASCADE",
+            name="fk_project_decisions_project_user",
+        ),
+        CheckConstraint(
+            "status IN ('proposed', 'accepted', 'superseded', 'deprecated')",
+            name="project_decision_status",
+        ),
+        Index("ix_project_decisions_project_status", "project_id", "status"),
+        Index("ix_project_decisions_user", "user_id"),
+    )
+
+
+class MemoryItem(Base):
+    """Core user-owned, provenance-aware persistent memory record."""
+
+    __tablename__ = "memory_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    provenance_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_trust: Mapped[str] = mapped_column(String(32), nullable=False, default="medium")
+    source_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_workflow_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workflows.id", ondelete="SET NULL"), nullable=True
+    )
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"), nullable=True
+    )
+    goal_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("goals.id", ondelete="SET NULL"), nullable=True
+    )
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    confirmation_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="unconfirmed"
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
+    revision_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    last_accessed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    revisions: Mapped[list["MemoryRevision"]] = relationship(
+        back_populates="memory",
+        cascade="all, delete-orphan",
+        order_by="MemoryRevision.revision_number",
+    )
+    feedback_entries: Mapped[list["MemoryFeedback"]] = relationship(
+        back_populates="memory",
+        cascade="all, delete-orphan",
+    )
+
+    __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_memory_items_id_user"),
+        CheckConstraint(
+            "category IN ('semantic', 'episodic', 'procedural', 'project', 'goal', 'working')",
+            name="memory_category",
+        ),
+        CheckConstraint(
+            "provenance_type IN ('user_stated', 'user_confirmed', 'document_derived', "
+            "'workflow_derived', 'external_import', 'ai_inferred')",
+            name="memory_provenance_type",
+        ),
+        CheckConstraint(
+            "source_trust IN ('high', 'medium', 'low', 'untrusted')",
+            name="memory_source_trust",
+        ),
+        CheckConstraint(
+            "confidence >= 0.0 AND confidence <= 1.0",
+            name="memory_confidence_range",
+        ),
+        CheckConstraint(
+            "confirmation_status IN ('confirmed', 'unconfirmed', 'rejected')",
+            name="memory_confirmation_status",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'active', 'superseded', 'archived')",
+            name="memory_status",
+        ),
+        CheckConstraint("revision_number >= 1", name="memory_revision_positive"),
+        CheckConstraint(
+            "category != 'working' OR expires_at IS NOT NULL",
+            name="working_memory_requires_expiration",
+        ),
+        Index("ix_memory_items_user_cat_status", "user_id", "category", "status"),
+        Index("ix_memory_items_user_hash", "user_id", "content_hash"),
+        Index("ix_memory_items_expires", "expires_at"),
+    )
+
+
+class MemoryRevision(Base):
+    """Immutable historical revision record for a MemoryItem."""
+
+    __tablename__ = "memory_revisions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    memory_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    revision_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    previous_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_content: Mapped[str] = mapped_column(Text, nullable=False)
+    change_source: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(32), nullable=False, default="user")
+    source_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    memory: Mapped["MemoryItem"] = relationship(back_populates="revisions")
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["memory_id", "user_id"],
+            ["memory_items.id", "memory_items.user_id"],
+            ondelete="CASCADE",
+            name="fk_memory_revisions_memory_user",
+        ),
+        UniqueConstraint("memory_id", "revision_number", name="uq_memory_revisions_mem_rev"),
+        CheckConstraint("revision_number >= 1", name="memory_revision_num_positive"),
+        CheckConstraint(
+            "actor_type IN ('user', 'system', 'curator')",
+            name="memory_revision_actor_type",
+        ),
+        Index("ix_memory_revisions_user", "user_id"),
+    )
+
+
+@event.listens_for(MemoryRevision, "before_update", propagate=True)
+def _prevent_memory_revision_update(*_args: object) -> None:
+    """Enforce append-only immutability on MemoryRevision records."""
+    raise ImmutableRevisionError("MemoryRevision records are immutable and cannot be updated.")
+
+
+class MemoryRelationship(Base):
+    """Owner-scoped directed relationship between two MemoryItems."""
+
+    __tablename__ = "memory_relationships"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    source_memory_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    target_memory_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    relation_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["source_memory_id", "user_id"],
+            ["memory_items.id", "memory_items.user_id"],
+            ondelete="CASCADE",
+            name="fk_memory_rel_source_user",
+        ),
+        ForeignKeyConstraint(
+            ["target_memory_id", "user_id"],
+            ["memory_items.id", "memory_items.user_id"],
+            ondelete="CASCADE",
+            name="fk_memory_rel_target_user",
+        ),
+        CheckConstraint("source_memory_id != target_memory_id", name="no_self_memory_relationship"),
+        CheckConstraint(
+            "relation_type IN ('related_to', 'derived_from', 'contradicts', "
+            "'supersedes', 'belongs_to_project', 'supports_goal')",
+            name="memory_relationship_type",
+        ),
+        UniqueConstraint(
+            "source_memory_id",
+            "target_memory_id",
+            "relation_type",
+            name="uq_memory_rel_src_tgt_type",
+        ),
+        Index("ix_memory_rel_user", "user_id"),
+    )
+
+
+class MemoryAccessLog(Base):
+    """Content-free audit-friendly access log for memory operations."""
+
+    __tablename__ = "memory_access_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    memory_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    operation_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    workflow_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workflows.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["memory_id", "user_id"],
+            ["memory_items.id", "memory_items.user_id"],
+            ondelete="CASCADE",
+            name="fk_memory_access_logs_memory_user",
+        ),
+        CheckConstraint(
+            "operation_type IN ('retrieval', 'creation', 'update', 'confirmation', "
+            "'archive', 'deletion', 'feedback')",
+            name="memory_access_operation_type",
+        ),
+        Index("ix_memory_access_logs_user_created", "user_id", "created_at"),
+        Index("ix_memory_access_logs_memory", "memory_id"),
+    )
+
+
+class MemoryFeedback(Base):
+    """User feedback on a MemoryItem (informs future Phase 5C curation; never auto-mutates)."""
+
+    __tablename__ = "memory_feedback"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    memory_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    feedback_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    explanation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    memory: Mapped["MemoryItem"] = relationship(back_populates="feedback_entries")
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["memory_id", "user_id"],
+            ["memory_items.id", "memory_items.user_id"],
+            ondelete="CASCADE",
+            name="fk_memory_feedback_memory_user",
+        ),
+        CheckConstraint(
+            "feedback_type IN ('correct', 'incorrect', 'outdated', 'not_useful', 'do_not_use')",
+            name="memory_feedback_type",
+        ),
+        Index("ix_memory_feedback_memory", "memory_id"),
+        Index("ix_memory_feedback_user", "user_id"),
     )
