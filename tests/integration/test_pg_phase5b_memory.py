@@ -9,6 +9,7 @@ from app.core.security import hash_password
 from app.db.models import (
     Goal,
     GoalMilestone,
+    ImmutableRevisionError,
     MemoryFeedback,
     MemoryItem,
     MemoryRelationship,
@@ -141,7 +142,16 @@ def test_pg_phase5b_revision_trigger_and_nullable_owner_fks(pg_clean_db: str) ->
             )
             db.commit()
 
-            # 1. PG trigger blocks bulk SQLAlchemy UPDATE and direct SQL UPDATE on memory_revisions
+            # 1. ORM, bulk SQLAlchemy, and direct SQL UPDATEs on memory_revisions fail
+            rev_row = db.scalar(
+                select(MemoryRevision).where(MemoryRevision.memory_id == mem_u1.id)
+            )
+            assert rev_row is not None
+            rev_row.updated_content = "orm hacked"
+            with pytest.raises(ImmutableRevisionError):
+                db.flush()
+            db.rollback()
+
             with pytest.raises(DBAPIError):
                 db.execute(
                     update(MemoryRevision)
@@ -174,15 +184,44 @@ def test_pg_phase5b_revision_trigger_and_nullable_owner_fks(pg_clean_db: str) ->
                     db.flush()
                 db.rollback()
 
-            # 3. Deleting owner's Project sets ONLY project_id = NULL on memory_items
+            # 3. Deleting Project, Goal, and Workflow sets ONLY that column to NULL
             p1_ref = db.scalar(select(Project).where(Project.id == p1.id))
             assert p1_ref is not None
             db.delete(p1_ref)
             db.commit()
+            db.expire_all()
 
             refreshed = db.scalar(select(MemoryItem).where(MemoryItem.id == mem_u1.id))
             assert refreshed is not None
             assert refreshed.project_id is None
+            assert refreshed.goal_id == g1.id
+            assert refreshed.source_workflow_id == wf1.id
+            assert refreshed.user_id == u1.id
+
+            g1_ref = db.scalar(select(Goal).where(Goal.id == g1.id))
+            assert g1_ref is not None
+            db.delete(g1_ref)
+            db.commit()
+            db.expire_all()
+
+            refreshed = db.scalar(select(MemoryItem).where(MemoryItem.id == mem_u1.id))
+            assert refreshed is not None
+            assert refreshed.project_id is None
+            assert refreshed.goal_id is None
+            assert refreshed.source_workflow_id == wf1.id
+            assert refreshed.user_id == u1.id
+
+            wf1_ref = db.scalar(select(Workflow).where(Workflow.id == wf1.id))
+            assert wf1_ref is not None
+            db.delete(wf1_ref)
+            db.commit()
+            db.expire_all()
+
+            refreshed = db.scalar(select(MemoryItem).where(MemoryItem.id == mem_u1.id))
+            assert refreshed is not None
+            assert refreshed.project_id is None
+            assert refreshed.goal_id is None
+            assert refreshed.source_workflow_id is None
             assert refreshed.user_id == u1.id
     finally:
         engine.dispose()

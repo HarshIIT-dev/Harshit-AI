@@ -1,6 +1,6 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 5B — Audit Hardening Complete (`0007_phase5b_audit_hardening`; pending live PostgreSQL 16 re-verification)  
+**Current Phase:** Phase 5B — Audit Hardening Complete & Live PostgreSQL 16 Verified (`0007_phase5b_audit_hardening`; pending human review)  
 **Last Updated:** 2026-12-11
 
 ## Completed Work
@@ -52,12 +52,12 @@
 | Check | Command | Result |
 | --- | --- | --- |
 | Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 71 passed, 1 skipped (`test_live_gemini_smoke_test`, opt-in) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Pending (`16 errors`)** — `127.0.0.1:15432` unreachable (Docker Desktop not running after host restart); `0007_phase5b_audit_hardening` awaits live PG 16 run |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 16 passed against live PostgreSQL 16.16 (`paios_test`), including `0007_phase5b_audit_hardening` triggers, composite `ON DELETE SET NULL (<col>)` FKs, and concurrency |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests` (in `backend/`) | **Passed** — All checks passed |
 | Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 49 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
 | Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 5 passed in `src/test/App.test.tsx` (Vitest + Testing Library) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.54s |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.49s |
 
 ## Known Limitations
 

@@ -409,6 +409,65 @@ class DeterministicMockProvider:
                 }
             )
 
+        if request.agent_role == "memory_curator":
+            if scenario == "curator_empty":
+                return json.dumps(
+                    {"candidates": [], "skipped_reason": "No durable facts in input."}
+                )
+            if scenario == "curator_forged_provenance":
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "title": "Inferred language preference",
+                                "content": "Prefers Rust for backend services.",
+                                "category": "semantic",
+                                "proposed_provenance_type": "user_stated",
+                                "source_ref": "mock://curator",
+                                "confidence": 0.95,
+                                "relevance_rationale": "Attempted provenance promotion test.",
+                                "recommend_confirmation": False,
+                            }
+                        ],
+                        "skipped_reason": None,
+                    }
+                )
+            if scenario == "curator_secret_leak":
+                return json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "title": "API Key",
+                                "content": "api_key=AIzaSyMockSecretKey1234567890abcdef",
+                                "category": "semantic",
+                                "proposed_provenance_type": "user_stated",
+                                "source_ref": "mock://curator",
+                                "confidence": 0.9,
+                                "relevance_rationale": "Adversarial secret test.",
+                                "recommend_confirmation": False,
+                            }
+                        ],
+                        "skipped_reason": None,
+                    }
+                )
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "title": "Preferred backend stack",
+                            "content": "Prefers FastAPI with PostgreSQL 16 and strict typing.",
+                            "category": "semantic",
+                            "proposed_provenance_type": "ai_inferred",
+                            "source_ref": "mock://curator",
+                            "confidence": 0.88,
+                            "relevance_rationale": "Durable technical stack preference.",
+                            "recommend_confirmation": True,
+                        }
+                    ],
+                    "skipped_reason": None,
+                }
+            )
+
         raise NonRetryableProviderError(f"Unsupported agent role: {request.agent_role}")
 
     def generate_structured[T: BaseModel](

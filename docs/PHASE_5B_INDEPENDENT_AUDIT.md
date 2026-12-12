@@ -35,14 +35,14 @@
 | Check | Result | Notes |
 | --- | --- | --- |
 | Backend unit & security tests (`tests/backend`) | **71 passed, 1 skipped** | Includes bulk/raw SQL `MemoryRevision` immutability, historical `IdentityProfile` preservation, and cross-user nullable FK trigger tests on SQLite (`0007_phase5b_audit_hardening`). Live Gemini smoke test skipped without opt-in flag. |
+| PostgreSQL 16 integration & concurrency (`tests/integration`) | **16 passed** | Verified against live `PostgreSQL 16.16` (`paios-postgres-dev` on `127.0.0.1:15432`, `paios_test`): full `base -> head -> base -> head` migration (`0007_phase5b_audit_hardening`), catalog inspection (`trg_memory_revisions_immutable`, `fk_memory_items_project_user`, `fk_memory_items_goal_user`, `fk_memory_items_workflow_user`), ORM/bulk/raw SQL revision update blocking, cross-user nullable FK rejection, independent `ON DELETE SET NULL (<col>)` behavior, and concurrent threaded updates. |
 | Backend Ruff (`ruff check app ../tests`) | **Passed** | All checks passed after final edit. |
 | Backend Mypy (`mypy app`) | **Passed** | 0 issues in 49 source files. |
-| Frontend (`typecheck`, `vitest`, `vite build`) | **Passed** | `tsc` 0 errors, `5 passed` Vitest, production bundle built in 1.54s. |
-| PostgreSQL 16 integration & concurrency (`tests/integration`) | **16 errors (unreachable)** | `127.0.0.1:15432` refused connections because Docker Desktop (`paios-postgres-dev`) was not running after host restart. `0007_phase5b_audit_hardening` has **not yet been executed against live PostgreSQL 16**. |
+| Frontend (`typecheck`, `vitest`, `vite build`) | **Passed** | `tsc` 0 errors, `5 passed` Vitest, production bundle built in 1.49s. |
 
 ---
 
 ## 4. Remaining Limitations & Recommendation
 
-- **PostgreSQL 16 Verification Pending for `0007_phase5b_audit_hardening`:** Migration `0006` passed all 15 PostgreSQL 16 integration/concurrency tests prior to this audit, but `0007_phase5b_audit_hardening` (the PostgreSQL `BEFORE UPDATE` trigger and `ON DELETE SET NULL (<col>)` composite FKs) could not be tested against live PostgreSQL 16 because Docker Desktop was stopped.
-- **Recommendation:** **DO NOT ACCEPT (Conditionally Blocked Pending Live PostgreSQL 16 Run)** — Start Docker Desktop (`paios-postgres-dev`) and run `pytest -c pyproject.toml ../tests/integration -v -m postgres` to verify `0007_phase5b_audit_hardening` against PostgreSQL 16 before beginning Phase 5C.
+- **Known Limitations:** Working-memory TTL expiration is enforced on reads/edits (`list_memories`, `update_memory`, `confirm_memory`); scheduled background purging of expired rows is not yet implemented (deferred to later worker phases).
+- **Recommendation:** **ACCEPT PHASE 5B** — All Phase 5B audit findings are resolved, hardened via migration `0007_phase5b_audit_hardening`, and verified end-to-end against live PostgreSQL 16.16. Ready for human review before beginning Phase 5C.
