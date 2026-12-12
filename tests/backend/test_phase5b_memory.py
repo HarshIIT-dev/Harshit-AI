@@ -42,7 +42,7 @@ from app.services.memory import (
     upsert_identity_profile,
     upsert_project_context,
 )
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -289,10 +289,68 @@ def test_revisions_immutability_and_optimistic_concurrency(test_db_url: str) -> 
             assert p1.version == 1 and p2.version == 2
             active = get_active_identity_profile(db, user_id=user.id)
             assert active is not None and active.version == 2
-            assert len(list_identity_profile_versions(db, user_id=user.id)) == 2
+            versions = list_identity_profile_versions(db, user_id=user.id)
+            assert len(versions) == 2
+            # Historical v1 preserved intact
+            assert versions[1].version == 1
+            assert versions[1].is_active is False
+            assert versions[1].principles_json == ["Verify first"]
+            assert versions[0].version == 2
+            assert versions[0].is_active is True
+            assert versions[0].principles_json == ["Verify first", "Keep it simple"]
+
+            # Bulk SQLAlchemy update and direct SQL UPDATE on MemoryRevision blocked at DB level
+            with pytest.raises(IntegrityError):
+                db.execute(
+                    update(MemoryRevision)
+                    .where(MemoryRevision.memory_id == mem.id)
+                    .values(updated_content="bulk tampered")
+                )
+            db.rollback()
+
+            with pytest.raises(IntegrityError):
+                db.execute(
+                    text("UPDATE memory_revisions SET updated_content = 'raw tampered'")
+                )
+            db.rollback()
 
             with pytest.raises(ConcurrentMemoryUpdateError):
                 upsert_identity_profile(db, user_id=user.id, expected_version=1, preferred_name="X")
+
+            # Cross-user nullable links (project_id, goal_id) blocked at DB level
+            other = _create_user(db, "other@example.com")
+            other_proj = Project(user_id=other.id, name="Other Project")
+            other_goal = Goal(user_id=other.id, title="Other Goal")
+            db.add_all([other_proj, other_goal])
+            db.commit()
+
+            db.add(
+                MemoryItem(
+                    user_id=user.id,
+                    category="project",
+                    content="Cross-user project link",
+                    content_hash="z" * 64,
+                    provenance_type="user_stated",
+                    project_id=other_proj.id,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
+
+            db.add(
+                MemoryItem(
+                    user_id=user.id,
+                    category="goal",
+                    content="Cross-user goal link",
+                    content_hash="w" * 64,
+                    provenance_type="user_stated",
+                    goal_id=other_goal.id,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
     finally:
         engine.dispose()
 

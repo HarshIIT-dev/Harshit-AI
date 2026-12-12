@@ -10,7 +10,7 @@
 - **Objective:** Produce complete, security-reviewed design specifications for identity, memory taxonomy, PostgreSQL schema, retrieval, Gemini Curator boundary, APIs, and UI.
 - **Explicit Exclusions:** Zero code changes, migrations, dependencies, or live agents.
 
-### Phase 5B — Core Memory Data Model & Persistence *(Complete — Verified on PostgreSQL 16)*
+### Phase 5B — Core Memory Data Model & Persistence *(Hardened via `0007_phase5b_audit_hardening` — Pending Live PG 16 Re-Run)*
 - **Dependencies:** Phase 5A review & approval.
 - **Scope:** SQLAlchemy models (`identity_profiles`, `goal_milestones`, `project_contexts`, `project_decisions`, `memory_items`, `memory_revisions`, `memory_relationships`, `memory_access_logs`, `memory_feedback`), Alembic migration `0006`, deterministic sensitivity scanner, and CRUD/cascade deletion services.
 - **Tests:** Migration upgrade/downgrade on PostgreSQL 16 + SQLite, FK/check constraints, hard-delete cascade completeness, owner isolation, concurrent revision updates.

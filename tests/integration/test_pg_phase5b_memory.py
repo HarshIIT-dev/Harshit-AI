@@ -13,7 +13,9 @@ from app.db.models import (
     MemoryItem,
     MemoryRelationship,
     MemoryRevision,
+    Project,
     User,
+    Workflow,
 )
 from app.db.session import create_db_engine, create_session_factory
 from app.services.memory import (
@@ -24,8 +26,8 @@ from app.services.memory import (
     update_memory,
     upsert_identity_profile,
 )
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 pytestmark = pytest.mark.postgres
 
@@ -99,6 +101,89 @@ def test_pg_phase5b_composite_fks_and_cascade_deletion(pg_clean_db: str) -> None
                 db.scalars(select(MemoryFeedback).where(MemoryFeedback.memory_id == m1_id)).all()
                 == []
             )
+    finally:
+        engine.dispose()
+
+
+def test_pg_phase5b_revision_trigger_and_nullable_owner_fks(pg_clean_db: str) -> None:
+    """Verify PG trigger blocks revision updates and composite FKs block cross-user links."""
+    engine = create_db_engine(pg_clean_db)
+    SessionLocal = create_session_factory(engine)
+    try:
+        with SessionLocal() as db:
+            u1 = User(
+                email="pg_aud1@example.com",
+                display_name="Aud1",
+                password_hash=hash_password("Pw123456!"),
+            )
+            u2 = User(
+                email="pg_aud2@example.com",
+                display_name="Aud2",
+                password_hash=hash_password("Pw123456!"),
+            )
+            db.add_all([u1, u2])
+            db.flush()
+
+            p1 = Project(user_id=u1.id, name="U1 Project")
+            g1 = Goal(user_id=u1.id, title="U1 Goal")
+            wf1 = Workflow(user_id=u1.id, original_request="U1 Workflow")
+            db.add_all([p1, g1, wf1])
+            db.flush()
+
+            mem_u1 = create_memory(
+                db,
+                user_id=u1.id,
+                category="project",
+                content="Owned project memory",
+                project_id=p1.id,
+                goal_id=g1.id,
+                source_workflow_id=wf1.id,
+            )
+            db.commit()
+
+            # 1. PG trigger blocks bulk SQLAlchemy UPDATE and direct SQL UPDATE on memory_revisions
+            with pytest.raises(DBAPIError):
+                db.execute(
+                    update(MemoryRevision)
+                    .where(MemoryRevision.memory_id == mem_u1.id)
+                    .values(updated_content="bulk hacked")
+                )
+            db.rollback()
+
+            with pytest.raises(DBAPIError):
+                db.execute(text("UPDATE memory_revisions SET updated_content = 'sql hacked'"))
+            db.rollback()
+
+            # 2. PostgreSQL composite FKs block cross-user project_id, goal_id, source_workflow_id
+            for kwargs in (
+                {"project_id": p1.id},
+                {"goal_id": g1.id},
+                {"source_workflow_id": wf1.id},
+            ):
+                db.add(
+                    MemoryItem(
+                        user_id=u2.id,
+                        category="semantic",
+                        content="Cross-user link attempt",
+                        content_hash="a" * 64,
+                        provenance_type="user_stated",
+                        **kwargs,
+                    )
+                )
+                with pytest.raises(IntegrityError):
+                    db.flush()
+                db.rollback()
+
+            # 3. Deleting owner's Project sets ONLY project_id = NULL on memory_items
+            p1_ref = db.scalar(select(Project).where(Project.id == p1.id))
+            assert p1_ref is not None
+            db.delete(p1_ref)
+            db.commit()
+
+            refreshed = db.scalar(select(MemoryItem).where(MemoryItem.id == mem_u1.id))
+            assert refreshed is not None
+            assert refreshed.project_id is None
+            assert refreshed.user_id == u1.id
     finally:
         engine.dispose()
 

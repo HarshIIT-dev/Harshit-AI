@@ -1,6 +1,6 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 5B — Core Identity and Persistent Memory Data Layer (Complete; pending human review)  
+**Current Phase:** Phase 5B — Audit Hardening Complete (`0007_phase5b_audit_hardening`; pending live PostgreSQL 16 re-verification)  
 **Last Updated:** 2026-12-11
 
 ## Completed Work
@@ -44,21 +44,20 @@
 - **Strict Scope:** No database tables, Alembic migrations, `pgvector`/embeddings, API routes, or frontend changes were implemented in Phase 5A.
 
 ### Phase 5B (Core Identity & Persistent Memory Data Layer)
-- **Models & Migration (`0006_phase5b_memory_persistence`):** Added `identity_profiles`, `goal_milestones`, `project_contexts`, `project_decisions`, `memory_items`, `memory_revisions`, `memory_relationships`, `memory_access_logs`, and `memory_feedback` in [models.py](file:///d:/Harshit%20AI/backend/app/db/models.py) with composite `(id, user_id)` FKs, check constraints, and immutable `MemoryRevision` protection.
-- **Internal Persistence Service:** Implemented owner-scoped, optimistically concurrent operations in [memory.py](file:///d:/Harshit%20AI/backend/app/services/memory.py) (no public memory APIs, Curator, or retrieval ranking yet).
-- **Documentation:** Created [PHASE_5B_MEMORY_PERSISTENCE.md](PHASE_5B_MEMORY_PERSISTENCE.md).
+- **Models & Migration (`0006_phase5b_memory_persistence` + `0007_phase5b_audit_hardening`):** Added `identity_profiles`, `goal_milestones`, `project_contexts`, `project_decisions`, `memory_items`, `memory_revisions`, `memory_relationships`, `memory_access_logs`, and `memory_feedback` in [models.py](file:///d:/Harshit%20AI/backend/app/db/models.py) with composite `(id, user_id)` FKs, DB-level `MemoryRevision` immutability triggers, and `memory_items` nullable owner link protection.
+- **Audit:** Created [PHASE_5B_INDEPENDENT_AUDIT.md](PHASE_5B_INDEPENDENT_AUDIT.md).
 
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
 | Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 71 passed, 1 skipped (`test_live_gemini_smoke_test`, opt-in) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 15 passed against live PostgreSQL 16 (`paios_test`), including `0006_phase5b_memory_persistence` upgrade/downgrade |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Pending (`16 errors`)** — `127.0.0.1:15432` unreachable (Docker Desktop not running after host restart); `0007_phase5b_audit_hardening` awaits live PG 16 run |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests` (in `backend/`) | **Passed** — All checks passed |
 | Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 49 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
 | Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 5 passed in `src/test/App.test.tsx` (Vitest + Testing Library) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.13s |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.54s |
 
 ## Known Limitations
 
