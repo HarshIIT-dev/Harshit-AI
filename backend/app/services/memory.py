@@ -12,7 +12,7 @@ import uuid
 from datetime import UTC, date, datetime
 from typing import Any, cast
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -30,9 +30,11 @@ from app.db.models import (
     Project,
     ProjectContext,
     ProjectDecision,
+    User,
     Workflow,
 )
 from app.services.audit import record_audit_event
+from app.services.memory_sensitivity import screen_memory_sensitivity
 
 DEFAULT_SOURCE_TRUST_BY_PROVENANCE: dict[str, str] = {
     "user_stated": "high",
@@ -534,6 +536,174 @@ def list_memories(
     return list(db.scalars(stmt).all())
 
 
+def list_memories_paginated(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    category: str | None = None,
+    status: str | None = None,
+    confirmation_status: str | None = None,
+    provenance_type: str | None = None,
+    project_id: uuid.UUID | None = None,
+    goal_id: uuid.UUID | None = None,
+    include_expired: bool = False,
+    expired_only: bool = False,
+    limit: int = 20,
+    offset: int = 0,
+) -> tuple[list[MemoryItem], int]:
+    """List owner-scoped MemoryItems with total count and deterministic ordering."""
+    capped_limit = min(max(limit, 1), 100)
+    safe_offset = max(offset, 0)
+    now = datetime.now(UTC)
+
+    filters: list[Any] = [MemoryItem.user_id == user_id]
+    if category is not None:
+        filters.append(MemoryItem.category == category)
+    if status is not None:
+        filters.append(MemoryItem.status == status)
+    if confirmation_status is not None:
+        filters.append(MemoryItem.confirmation_status == confirmation_status)
+    if provenance_type is not None:
+        filters.append(MemoryItem.provenance_type == provenance_type)
+    if project_id is not None:
+        filters.append(MemoryItem.project_id == project_id)
+    if goal_id is not None:
+        filters.append(MemoryItem.goal_id == goal_id)
+    if expired_only:
+        filters.append(MemoryItem.expires_at.is_not(None))
+        filters.append(MemoryItem.expires_at <= now)
+    elif not include_expired:
+        filters.append((MemoryItem.expires_at.is_(None)) | (MemoryItem.expires_at > now))
+
+    total = db.scalar(select(func.count()).select_from(MemoryItem).where(*filters)) or 0
+    items = list(
+        db.scalars(
+            select(MemoryItem)
+            .where(*filters)
+            .order_by(MemoryItem.updated_at.desc(), MemoryItem.id.desc())
+            .offset(safe_offset)
+            .limit(capped_limit)
+        ).all()
+    )
+    return items, int(total)
+
+
+def get_memory_detail(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    memory_id: uuid.UUID,
+) -> tuple[MemoryItem, list[MemoryRevision], list[MemoryRelationship]]:
+    """Return an owner-scoped MemoryItem with revisions and relationships."""
+    item = get_memory_by_id(db, user_id=user_id, memory_id=memory_id, record_access=False)
+    revisions = list(
+        db.scalars(
+            select(MemoryRevision)
+            .where(MemoryRevision.memory_id == item.id, MemoryRevision.user_id == user_id)
+            .order_by(MemoryRevision.revision_number.desc())
+        ).all()
+    )
+    relationships = list(
+        db.scalars(
+            select(MemoryRelationship)
+            .where(
+                MemoryRelationship.user_id == user_id,
+                (MemoryRelationship.source_memory_id == item.id)
+                | (MemoryRelationship.target_memory_id == item.id),
+            )
+            .order_by(MemoryRelationship.created_at.desc())
+        ).all()
+    )
+    record_audit_event(
+        db,
+        actor_id=user_id,
+        event_type="memory.viewed",
+        entity_type="memory_item",
+        entity_id=item.id,
+        metadata={"category": item.category},
+    )
+    db.flush()
+    return item, revisions, relationships
+
+
+def get_memory_summary_counts(db: Session, *, user_id: uuid.UUID) -> dict[str, int]:
+    """Compute live owner-scoped memory overview counts from PostgreSQL/SQLite."""
+    now = datetime.now(UTC)
+    total_count = (
+        db.scalar(
+            select(func.count()).select_from(MemoryItem).where(MemoryItem.user_id == user_id)
+        )
+        or 0
+    )
+    active_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(MemoryItem)
+            .where(
+                MemoryItem.user_id == user_id,
+                MemoryItem.status == "active",
+                MemoryItem.confirmation_status == "confirmed",
+                (MemoryItem.expires_at.is_(None)) | (MemoryItem.expires_at > now),
+            )
+        )
+        or 0
+    )
+    pending_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(MemoryItem)
+            .where(
+                MemoryItem.user_id == user_id,
+                MemoryItem.status == "pending",
+                (MemoryItem.expires_at.is_(None)) | (MemoryItem.expires_at > now),
+            )
+        )
+        or 0
+    )
+    archived_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(MemoryItem)
+            .where(MemoryItem.user_id == user_id, MemoryItem.status == "archived")
+        )
+        or 0
+    )
+    conflict_rels = db.scalars(
+        select(MemoryRelationship).where(
+            MemoryRelationship.user_id == user_id,
+            MemoryRelationship.relation_type == "contradicts",
+        )
+    ).all()
+    conflicting_ids: set[uuid.UUID] = set()
+    for rel in conflict_rels:
+        conflicting_ids.add(rel.source_memory_id)
+        conflicting_ids.add(rel.target_memory_id)
+
+    conflicting_count = 0
+    if conflicting_ids:
+        conflicting_count = (
+            db.scalar(
+                select(func.count())
+                .select_from(MemoryItem)
+                .where(
+                    MemoryItem.user_id == user_id,
+                    MemoryItem.id.in_(conflicting_ids),
+                    MemoryItem.status.in_(("active", "pending")),
+                    (MemoryItem.expires_at.is_(None)) | (MemoryItem.expires_at > now),
+                )
+            )
+            or 0
+        )
+
+    return {
+        "total_count": int(total_count),
+        "active_count": int(active_count),
+        "pending_count": int(pending_count),
+        "archived_count": int(archived_count),
+        "conflicting_count": int(conflicting_count),
+    }
+
+
 def update_memory(
     db: Session,
     *,
@@ -674,6 +844,60 @@ def archive_memory(
         entity_type="memory_item",
         entity_id=item.id,
         metadata={"category": item.category},
+    )
+    db.flush()
+    return item
+
+
+def restore_memory(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    memory_id: uuid.UUID,
+) -> MemoryItem:
+    """Restore an archived, non-expired, non-rejected MemoryItem for its owner."""
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(select(User.id).where(User.id == user_id).with_for_update())
+
+    item = get_memory_by_id(db, user_id=user_id, memory_id=memory_id, record_access=False)
+    if item.status != "archived":
+        raise MemoryPersistenceError("Only archived memories can be restored.")
+    if item.confirmation_status == "rejected":
+        raise MemoryPersistenceError("Rejected memory cannot be restored.")
+
+    now = datetime.now(UTC)
+    if item.expires_at is not None:
+        exp = _as_utc(item.expires_at)
+        if exp is not None and exp <= now:
+            raise MemoryPersistenceError("Expired memory cannot be restored.")
+
+    screening = screen_memory_sensitivity(title=item.title, content=item.content)
+    if screening.blocked:
+        raise MemoryPersistenceError("Memory cannot be restored due to sensitivity policy.")
+
+    if item.confirmation_status == "confirmed":
+        dup_active = db.scalar(
+            select(MemoryItem.id).where(
+                MemoryItem.user_id == user_id,
+                MemoryItem.id != item.id,
+                MemoryItem.category == item.category,
+                MemoryItem.content_hash == item.content_hash,
+                MemoryItem.status == "active",
+                (MemoryItem.expires_at.is_(None)) | (MemoryItem.expires_at > now),
+            )
+        )
+        if dup_active is not None:
+            raise MemoryPersistenceError("Cannot restore: an active duplicate already exists.")
+
+    item.status = "active" if item.confirmation_status == "confirmed" else "pending"
+    _log_access(db, user_id=user_id, operation_type="update", memory_id=item.id)
+    record_audit_event(
+        db,
+        actor_id=user_id,
+        event_type="memory.restored",
+        entity_type="memory_item",
+        entity_id=item.id,
+        metadata={"category": item.category, "restored_status": item.status},
     )
     db.flush()
     return item

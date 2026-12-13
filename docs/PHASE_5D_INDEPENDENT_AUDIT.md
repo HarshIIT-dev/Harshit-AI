@@ -36,6 +36,37 @@ Executed on `paios_test` (`PostgreSQL 16.16`) against a **1,001-row** synthetic 
 - **Default Planner Plan:** `Limit -> Sort -> Seq Scan on memory_items` (`Execution Time: 0.749 ms` / `1.060 ms`, `48` shared buffer pages). At ~1,000 rows in memory, PostgreSQL's cost-based planner prefers scanning 48 shared buffer pages over a bitmap index scan.
 - **With `SET LOCAL enable_seqscan = off`:** `Limit -> Sort -> Bitmap Heap Scan on memory_items -> Bitmap Index Scan on ix_memory_items_user_cat_status` (`Execution Time: 0.773 ms`), confirming index usage and `search_vector @@ to_tsquery(...)` filter compatibility. At multi-user / larger table sizes where `search_vector` is more selective than `(user_id, status)`, the GIN index `ix_memory_items_search_vector` is available for `Bitmap Index Scan` / `BitmapAnd`.
 
+### 3.1 Follow-Up 5,000-Row Multi-User GIN Utilization & `0008` Reversibility Verification
+
+- **PostgreSQL Version:** `PostgreSQL 16.16 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit` (`paios_test`).
+- **Dataset Size & Distribution:** `5,000` synthetic `memory_items` across `5` users (`1,000` rows/user), `6` categories (`semantic`, `episodic`, `procedural`, `project`, `goal`, `working`), active (`90%`) and archived (`10%`), confirmed (`87.5%`) and unconfirmed (`12.5%`), with `3` selective rows (`zephyr_quantum_protocol`) for User 0 and `~2,500` common rows (`workflow_planning`), followed by `ANALYZE memory_items`.
+- **Compiled Production SQL (PostgreSQL dialect):**
+  ```sql
+  SELECT memory_items.id, ts_rank_cd(search_vector, to_tsquery(%(to_tsquery_1)s::REGCONFIG, %(to_tsquery_2)s::VARCHAR)) AS raw_rank
+  FROM memory_items
+  WHERE memory_items.user_id = %(user_id_1)s::UUID
+    AND memory_items.status = %(status_1)s::VARCHAR
+    AND memory_items.confirmation_status = %(confirmation_status_1)s::VARCHAR
+    AND memory_items.category IN (...)
+    AND (memory_items.expires_at IS NULL OR memory_items.expires_at > %(expires_at_1)s::TIMESTAMP WITH TIME ZONE)
+    AND (search_vector @@ to_tsquery(%(to_tsquery_1)s::REGCONFIG, %(to_tsquery_2)s::VARCHAR))
+  ORDER BY ts_rank_cd(search_vector, to_tsquery(%(to_tsquery_1)s::REGCONFIG, %(to_tsquery_2)s::VARCHAR)) DESC, memory_items.updated_at DESC
+  LIMIT %(param_1)s::INTEGER
+  ```
+- **Actual `EXPLAIN (ANALYZE, BUFFERS)` Results:**
+  1. **Default Planner — Selective FTS (`zephyr`, all 6 categories, NO planner overrides):**
+     - **Plan:** `Limit -> Sort -> Bitmap Heap Scan on memory_items -> Bitmap Index Scan on ix_memory_items_search_vector` (`Index Cond: (search_vector @@ '''zephyr'''::tsquery)`).
+     - **Result:** **Natural GIN index utilization (`ix_memory_items_search_vector`)**, `Execution Time: 1.291 ms`, `3` rows returned, `134` shared buffer hits.
+  2. **Default Planner — Common FTS (`workflow`, all 6 categories):**
+     - **Plan:** `Bitmap Heap Scan on memory_items -> Bitmap Index Scan on ix_memory_items_user_cat_status` (`Execution Time: ~0.59 ms`). Cost-based planner prefers the `(user_id, category, status)` B-tree index when the search term is common across all users.
+  3. **Default Planner — Selective FTS + Single Category (`category IN ('project')`):**
+     - **Plan:** `Bitmap Heap Scan on memory_items -> Bitmap Index Scan on ix_memory_items_user_cat_status` (`Execution Time: 0.478 ms`, `2` index buffer hits).
+  4. **Diagnostic Isolated FTS (`search_vector @@ to_tsquery('english', 'zephyr')`, `enable_seqscan=off`):**
+     - **Plan:** `Bitmap Heap Scan on memory_items -> Bitmap Index Scan on ix_memory_items_search_vector` (`Execution Time: 0.874 ms`).
+- **Migration `0008_phase5d_memory_fts` Reversibility (`paios_test`):**
+  - `alembic downgrade 0007_phase5b_audit_hardening`: `alembic_version = '0007_phase5b_audit_hardening'`, `search_vector` columns = `0`, `ix_memory_items_search_vector` indexes = `0`.
+  - `alembic upgrade head`: `alembic_version = '0008_phase5d_memory_fts'`, `search_vector` (`tsvector`) and `CREATE INDEX ix_memory_items_search_vector ON public.memory_items USING gin (search_vector)` restored cleanly.
+
 ---
 
 ## 4. Regression Results (Actual Counts & Exit Codes)

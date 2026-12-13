@@ -7,6 +7,15 @@ import type {
   DashboardSummary,
   Goal,
   GoalStatus,
+  IdentityProfileOverview,
+  MemoryCategory,
+  MemoryConfirmationStatus,
+  MemoryDetail,
+  MemoryItem,
+  MemoryProvenanceType,
+  MemorySearchResponse,
+  MemoryStatus,
+  MemorySummaryCounts,
   PaginatedResponse,
   Plan,
   Priority,
@@ -352,4 +361,77 @@ export const api = {
 
   testProviderConnection: () =>
     request<ProviderStatus>("/api/v1/system/provider/test", { method: "POST" }),
+
+  getIdentityOverview: () => request<IdentityProfileOverview>("/api/v1/identity"),
+
+  getMemorySummary: () => request<MemorySummaryCounts>("/api/v1/memories/summary"),
+
+  listMemories: (params?: {
+    category?: MemoryCategory;
+    status?: MemoryStatus;
+    confirmation_status?: MemoryConfirmationStatus;
+    provenance_type?: MemoryProvenanceType;
+    project_id?: string;
+    goal_id?: string;
+    include_expired?: boolean;
+    expired_only?: boolean;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const search = new URLSearchParams();
+    if (params?.category) search.set("category", params.category);
+    if (params?.status) search.set("status", params.status);
+    if (params?.confirmation_status) search.set("confirmation_status", params.confirmation_status);
+    if (params?.provenance_type) search.set("provenance_type", params.provenance_type);
+    if (params?.project_id) search.set("project_id", params.project_id);
+    if (params?.goal_id) search.set("goal_id", params.goal_id);
+    if (params?.include_expired) search.set("include_expired", "true");
+    if (params?.expired_only) search.set("expired_only", "true");
+    if (params?.limit !== undefined) search.set("limit", String(params.limit));
+    if (params?.offset !== undefined) search.set("offset", String(params.offset));
+    const qs = search.toString();
+    return request<PaginatedResponse<MemoryItem>>(`/api/v1/memories${qs ? `?${qs}` : ""}`);
+  },
+
+  searchMemories: (params: {
+    q: string;
+    category?: MemoryCategory;
+    project_id?: string;
+    goal_id?: string;
+    limit?: number;
+  }) => {
+    const search = new URLSearchParams();
+    search.set("q", params.q);
+    if (params.category) search.set("category", params.category);
+    if (params.project_id) search.set("project_id", params.project_id);
+    if (params.goal_id) search.set("goal_id", params.goal_id);
+    if (params.limit !== undefined) search.set("limit", String(params.limit));
+    return request<MemorySearchResponse>(`/api/v1/memories/search?${search.toString()}`);
+  },
+
+  getMemoryDetail: (id: string) => request<MemoryDetail>(`/api/v1/memories/${id}`),
+
+  updateMemory: (
+    id: string,
+    payload: { expected_revision: number; title?: string; content: string },
+  ) =>
+    request<MemoryItem>(`/api/v1/memories/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  confirmMemory: (id: string, confirm: boolean) =>
+    request<MemoryItem>(`/api/v1/memories/${id}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ confirm }),
+    }),
+
+  archiveMemory: (id: string) =>
+    request<MemoryItem>(`/api/v1/memories/${id}/archive`, { method: "POST" }),
+
+  restoreMemory: (id: string) =>
+    request<MemoryItem>(`/api/v1/memories/${id}/restore`, { method: "POST" }),
+
+  deleteMemoryPermanently: (id: string) =>
+    request<void>(`/api/v1/memories/${id}`, { method: "DELETE" }),
 };

@@ -1,6 +1,6 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 5D — Audit-Hardened & Verified (Complete; pending human review)  
+**Current Phase:** Phase 5E — Audit-Hardened & Verified (Complete; pending human review)  
 **Last Updated:** 2026-12-11
 
 ## Completed Work
@@ -59,17 +59,22 @@
 - **Safe Agent Injection (`engine.py`, `prompts.py`):** Escaped `<untrusted_memory_context>` injection for `orchestrator`, `researcher`, `strategist`, and `planner` only (`verifier` strictly isolated).
 - **Documentation:** Created [PHASE_5D_MEMORY_RETRIEVAL_AND_CONTEXT.md](PHASE_5D_MEMORY_RETRIEVAL_AND_CONTEXT.md).
 
+### Phase 5E (Memory Management APIs & Frontend Interface)
+- **Backend APIs (`backend/app/api/v1/memories.py`, `identity.py`, `schemas/memories.py`):** Implemented authenticated, CSRF-protected, owner-scoped `/api/v1/memories` (`summary`, `search`, paginated `list`, `detail`, `PATCH`, `confirm`, `archive`, `restore`, `DELETE`) and read-only `/api/v1/identity` backed by Phase 5B–5D services.
+- **Frontend UI (`frontend/src/pages/MemoryPage.tsx`):** Added Memory overview cards, read-only Identity overview, pending confirmation queue, category tabs, debounced FTS search, filters, pagination, detail/revision/eligibility view, optimistic correction form, and `ConfirmDialog` for archive/restore/permanent delete.
+- **Documentation:** Created [PHASE_5E_MEMORY_MANAGEMENT.md](PHASE_5E_MEMORY_MANAGEMENT.md).
+
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 80 passed, 2 skipped (opt-in live Gemini tests) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 21 passed against live PostgreSQL 16.16 (`paios_test`), including `0008_phase5d_memory_fts` GIN index, 240+ row FTS perf, and concurrent retrieval/updates |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 83 passed, 2 skipped (opt-in live Gemini tests) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 22 passed against live PostgreSQL 16.16 (`paios_test`), including Phase 5E concurrent PATCH/confirm and delete |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 54 source files |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 57 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
-| Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 5 passed in `src/test/App.test.tsx` (Vitest + Testing Library) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.47s |
+| Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 8 passed (`App.test.tsx` + `MemoryPage.test.tsx`) |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-B_7iAZX6.js` in 1.45s |
 
 ## Known Limitations
 

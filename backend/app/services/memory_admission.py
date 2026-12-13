@@ -448,6 +448,12 @@ def confirm_candidate_memory(
     if item is None:
         raise MemoryNotFoundError("Memory item not found.")
 
+    now = datetime.now(UTC)
+    if item.expires_at is not None:
+        exp = item.expires_at if item.expires_at.tzinfo else item.expires_at.replace(tzinfo=UTC)
+        if exp <= now:
+            raise MemoryPersistenceError("Expired memory cannot be confirmed.")
+
     # Idempotent return if already in the target confirmed/rejected state
     if confirm and item.status == "active" and item.confirmation_status == "confirmed":
         return item
@@ -456,12 +462,6 @@ def confirm_candidate_memory(
 
     if item.status in ("archived", "superseded"):
         raise MemoryPersistenceError(f"Memory in status '{item.status}' cannot be confirmed.")
-
-    now = datetime.now(UTC)
-    if item.expires_at is not None:
-        exp = item.expires_at if item.expires_at.tzinfo else item.expires_at.replace(tzinfo=UTC)
-        if exp <= now:
-            raise MemoryPersistenceError("Expired memory cannot be confirmed.")
 
     if not confirm:
         return confirm_memory(db, user_id=user_id, memory_id=memory_id, confirm=False)

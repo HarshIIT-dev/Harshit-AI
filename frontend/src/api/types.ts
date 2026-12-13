@@ -231,3 +231,97 @@ export interface ProviderStatus {
   last_test_message: string | null;
   last_tested_at: string | null;
 }
+
+export type MemoryCategory = "semantic" | "episodic" | "procedural" | "project" | "goal" | "working";
+export type MemoryStatus = "pending" | "active" | "superseded" | "archived";
+export type MemoryConfirmationStatus = "confirmed" | "unconfirmed" | "rejected";
+export type MemoryProvenanceType =
+  | "user_stated"
+  | "user_confirmed"
+  | "document_derived"
+  | "workflow_derived"
+  | "external_import"
+  | "ai_inferred";
+
+export interface MemorySummaryCounts {
+  total_count: number;
+  active_count: number;
+  pending_count: number;
+  archived_count: number;
+  conflicting_count: number;
+}
+
+export interface MemoryRevisionItem {
+  id: string;
+  revision_number: number;
+  previous_content: string | null;
+  updated_content: string;
+  change_source: string;
+  actor_type: string;
+  source_ref: string | null;
+  created_at: string;
+}
+
+export interface MemoryRelationshipItem {
+  id: string;
+  source_memory_id: string;
+  target_memory_id: string;
+  relation_type: string;
+  created_at: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  category: MemoryCategory;
+  title: string;
+  content: string;
+  provenance_type: MemoryProvenanceType;
+  source_trust: string;
+  source_ref: string | null;
+  project_id: string | null;
+  goal_id: string | null;
+  confidence: number;
+  confirmation_status: MemoryConfirmationStatus;
+  status: MemoryStatus;
+  revision_number: number;
+  is_expired: boolean;
+  retrieval_eligible: boolean;
+  exclusion_reasons: string[];
+  has_conflict: boolean;
+  conflicting_memory_ids: string[];
+  last_accessed_at: string | null;
+  expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryDetail extends MemoryItem {
+  revisions: MemoryRevisionItem[];
+  relationships: MemoryRelationshipItem[];
+}
+
+export interface MemorySearchHit {
+  item: MemoryItem;
+  score: number;
+  retrieval_explanation: string;
+}
+
+export interface MemorySearchResponse {
+  hits: MemorySearchHit[];
+  considered_count: number;
+  outcome: string;
+  reason: string | null;
+}
+
+export interface IdentityProfileOverview {
+  configured: boolean;
+  version: number | null;
+  preferred_name: string | null;
+  background_summary: string;
+  skills: string[];
+  principles: string[];
+  preferences: Record<string, unknown>;
+  constraints: Record<string, unknown>;
+  reserved_decisions: string[];
+  updated_at: string | null;
+}

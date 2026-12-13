@@ -27,7 +27,7 @@
 - **Scope:** PostgreSQL FTS (`TSVECTOR` + GIN) retrieval pipeline, composite ranking, token-budget trimmer (`<= 1200` tokens), `memory_access_logs` recording, and `<untrusted_memory_context>` injection into `Orchestrator`/`Researcher`/`Strategist`/`Planner` (excluding `Verifier`).
 - **Tests:** Precision/recall fixture suite, token-budget enforcement, prompt-injection resistance (malicious stored memory cannot alter plan authorization), cross-user retrieval isolation.
 
-### Phase 5E — Memory Management UI & User Controls
+### Phase 5E — Memory Management UI and User Controls *(Complete & Audit-Hardened — Verified on PG 16.16 & Vitest)*
 - **Dependencies:** Phase 5B–5D APIs.
 - **Scope:** REST endpoints (`/api/v1/identity`, `/api/v1/memories`, milestones/project-context routes) and React `MemoryPage.tsx` (search, filters, confirm/reject candidates, edit with revision history, feedback controls, archive vs permanent delete confirmation, retrieval explanation drawer).
 - **Tests:** API auth/CSRF/ownership tests + Vitest component & workflow tests + `tsc` + Vite build.
