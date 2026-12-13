@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from app.core.config import Settings
@@ -12,12 +12,12 @@ from app.core.security import hash_password
 from app.db.models import AuditEvent, MemoryItem, MemoryRelationship, Project, User
 from app.db.session import create_db_engine, create_session_factory
 from app.orchestration.provider import (
-    MalformedModelOutputError,
     DeterministicMockProvider,
+    MalformedModelOutputError,
     ProviderTimeoutError,
 )
 from app.providers.gemini import GeminiProvider
-from app.services.memory import MemoryNotFoundError, create_memory
+from app.services.memory import MemoryNotFoundError, MemoryPersistenceError, create_memory
 from app.services.memory_admission import (
     admit_curation_proposal,
     confirm_candidate_memory,
@@ -286,6 +286,168 @@ def test_admission_gate_lifecycle_duplicates_conflicts_and_security(test_db_url:
             wm_row = db.scalar(select(MemoryItem).where(MemoryItem.id == wm_res.memory_id))
             assert wm_row is not None and wm_row.expires_at is not None
             assert wm_row.expires_at.replace(tzinfo=UTC) > datetime.now(UTC)
+            db.commit()
+    finally:
+        engine.dispose()
+
+
+def test_confirmation_revalidation_idempotency_and_provenance_channels(test_db_url: str) -> None:
+    """Verify confirm_candidate_memory revalidates expiry, duplicates, conflicts, and channels."""
+    engine = create_db_engine(test_db_url)
+    SessionLocal = create_session_factory(engine)
+    try:
+        uid = uuid.uuid4()
+        # Verify forged user_stated across all non-direct channels
+        for channel, expected_prov in (
+            ("user_direct", "user_stated"),
+            ("user_confirmed", "user_confirmed"),
+            ("document", "document_derived"),
+            ("workflow", "workflow_derived"),
+            ("external_import", "external_import"),
+            ("agent_inference", "ai_inferred"),
+        ):
+            prov, _ = validate_provenance_and_trust(
+                proposed_provenance="user_stated",
+                source_context=TrustedSourceContext(user_id=uid, source_channel=channel),  # type: ignore[arg-type]
+            )
+            assert prov == expected_prov
+
+        with SessionLocal() as db:
+            user = _create_user(db, "confirm_audit@example.com")
+            db.commit()
+
+            # 1. Expired pending candidate cannot be confirmed
+            exp_cand = MemoryCandidateProposal(
+                title="Expiring note",
+                content="Focus on audit tests today.",
+                category="working",
+                proposed_provenance_type="ai_inferred",
+                confidence=0.8,
+                relevance_rationale="Test expiry",
+                working_ttl_hours=1,
+            )
+            exp_res = evaluate_and_admit_candidate(
+                db,
+                candidate=exp_cand,
+                source_context=TrustedSourceContext(
+                    user_id=user.id, source_channel="agent_inference"
+                ),
+            )
+            assert exp_res.memory_id is not None
+            exp_row = db.scalar(select(MemoryItem).where(MemoryItem.id == exp_res.memory_id))
+            assert exp_row is not None
+            exp_row.expires_at = datetime.now(UTC) - timedelta(minutes=5)
+            db.commit()
+
+            with pytest.raises(MemoryPersistenceError, match="Expired"):
+                confirm_candidate_memory(db, user_id=user.id, memory_id=exp_res.memory_id)
+
+            # 2. Pending candidate blocked from confirmation if duplicate active memory appears
+            p_dup = evaluate_and_admit_candidate(
+                db,
+                candidate=MemoryCandidateProposal(
+                    title="Editor",
+                    content="Uses Neovim for quick edits.",
+                    category="semantic",
+                    proposed_provenance_type="ai_inferred",
+                    confidence=0.75,
+                    relevance_rationale="Test late duplicate",
+                ),
+                source_context=TrustedSourceContext(
+                    user_id=user.id, source_channel="agent_inference"
+                ),
+            )
+            assert p_dup.memory_id is not None
+            create_memory(
+                db,
+                user_id=user.id,
+                category="semantic",
+                title="Editor",
+                content="Uses Neovim for quick edits.",
+                provenance_type="user_stated",
+            )
+            db.commit()
+
+            with pytest.raises(MemoryPersistenceError, match="Duplicate"):
+                confirm_candidate_memory(db, user_id=user.id, memory_id=p_dup.memory_id)
+
+            # 3. Late-arriving conflict records contradicts link without overwriting existing
+            p_conf = evaluate_and_admit_candidate(
+                db,
+                candidate=MemoryCandidateProposal(
+                    title="Cloud Provider",
+                    content="Prefers GCP for backend hosting.",
+                    category="semantic",
+                    proposed_provenance_type="ai_inferred",
+                    confidence=0.85,
+                    relevance_rationale="Test late conflict",
+                ),
+                source_context=TrustedSourceContext(
+                    user_id=user.id, source_channel="agent_inference"
+                ),
+            )
+            assert p_conf.memory_id is not None
+            existing_cloud = create_memory(
+                db,
+                user_id=user.id,
+                category="semantic",
+                title="Cloud Provider",
+                content="Prefers AWS for backend hosting.",
+                provenance_type="user_stated",
+            )
+            db.commit()
+
+            confirmed_conf = confirm_candidate_memory(
+                db, user_id=user.id, memory_id=p_conf.memory_id, confirm=True
+            )
+            db.commit()
+            assert confirmed_conf.status == "active"
+            db.refresh(existing_cloud)
+            assert existing_cloud.content == "Prefers AWS for backend hosting."
+            rel = db.scalar(
+                select(MemoryRelationship).where(
+                    MemoryRelationship.source_memory_id == p_conf.memory_id,
+                    MemoryRelationship.target_memory_id == existing_cloud.id,
+                )
+            )
+            assert rel is not None and rel.relation_type == "contradicts"
+
+            # 4. Repeated confirmation is idempotent (no duplicate audit events)
+            before_count = len(
+                db.scalars(
+                    select(AuditEvent).where(
+                        AuditEvent.entity_id == str(p_conf.memory_id),
+                        AuditEvent.event_type == "memory.confirmed",
+                    )
+                ).all()
+            )
+            confirm_candidate_memory(db, user_id=user.id, memory_id=p_conf.memory_id, confirm=True)
+            after_count = len(
+                db.scalars(
+                    select(AuditEvent).where(
+                        AuditEvent.entity_id == str(p_conf.memory_id),
+                        AuditEvent.event_type == "memory.confirmed",
+                    )
+                ).all()
+            )
+            assert before_count == 1 and after_count == 1
+
+            # 5. Different categories with identical text are not treated as duplicates
+            diff_cat = evaluate_and_admit_candidate(
+                db,
+                candidate=MemoryCandidateProposal(
+                    title="Cloud Provider",
+                    content="Prefers AWS for backend hosting.",
+                    category="project",
+                    proposed_provenance_type="user_stated",
+                    confidence=1.0,
+                    relevance_rationale="Project-scoped copy",
+                ),
+                source_context=TrustedSourceContext(
+                    user_id=user.id, source_channel="user_direct"
+                ),
+            )
+            assert diff_cat.decision == "ACCEPT"
             db.commit()
     finally:
         engine.dispose()

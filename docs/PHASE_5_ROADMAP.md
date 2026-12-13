@@ -16,13 +16,13 @@
 - **Tests:** Migration upgrade/downgrade on PostgreSQL 16 + SQLite, FK/check constraints, hard-delete cascade completeness, owner isolation, concurrent revision updates.
 - **Acceptance Criteria:** `0006` upgrades/downgrades cleanly on PostgreSQL 16; deletion removes 100% of child rows.
 
-### Phase 5C — Memory Admission, Curator & Lifecycle
+### Phase 5C — Memory Admission, Curator & Lifecycle *(Complete & Audit-Hardened — Verified on PG 16.16 & Live Gemini Eval)*
 - **Dependencies:** Phase 5B.
 - **Scope:** `MemoryCurator` typed Pydantic proposal schema (`extra="forbid"`), deterministic Admission Gate (confidence, provenance, deduplication, conflict detection, working-memory TTL enforcement), and workflow-completion proposal hook.
 - **Tests:** Sensitive-data rejection tests, conflict/poisoning tests, `ai_inferred` cannot overwrite `user_stated`, TTL expiration tests, mocked Curator outputs.
 - **Exclusions:** No automatic silent persistence of sensitive PII or unconfirmed assumptions.
 
-### Phase 5D — Retrieval & Gemini Context Integration
+### Phase 5D — Retrieval & Gemini Context Integration *(Complete & Audit-Hardened — Verified on PG 16.16)*
 - **Dependencies:** Phase 5B, 5C.
 - **Scope:** PostgreSQL FTS (`TSVECTOR` + GIN) retrieval pipeline, composite ranking, token-budget trimmer (`<= 1200` tokens), `memory_access_logs` recording, and `<untrusted_memory_context>` injection into `Orchestrator`/`Researcher`/`Strategist`/`Planner` (excluding `Verifier`).
 - **Tests:** Precision/recall fixture suite, token-budget enforcement, prompt-injection resistance (malicious stored memory cannot alter plan authorization), cross-user retrieval isolation.

@@ -27,7 +27,7 @@ def test_pg_fresh_migration_downgrade_and_reupgrade(pg_clean_db: str) -> None:
     try:
         with engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0007_phase5b_audit_hardening"
+            assert rev == "0008_phase5d_memory_fts"
             tables = {
                 row[0]
                 for row in conn.execute(

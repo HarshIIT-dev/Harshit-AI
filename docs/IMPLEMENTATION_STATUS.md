@@ -1,6 +1,6 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 5B — Audit Hardening Complete & Live PostgreSQL 16 Verified (`0007_phase5b_audit_hardening`; pending human review)  
+**Current Phase:** Phase 5D — Audit-Hardened & Verified (Complete; pending human review)  
 **Last Updated:** 2026-12-11
 
 ## Completed Work
@@ -47,17 +47,29 @@
 - **Models & Migration (`0006_phase5b_memory_persistence` + `0007_phase5b_audit_hardening`):** Added `identity_profiles`, `goal_milestones`, `project_contexts`, `project_decisions`, `memory_items`, `memory_revisions`, `memory_relationships`, `memory_access_logs`, and `memory_feedback` in [models.py](file:///d:/Harshit%20AI/backend/app/db/models.py) with composite `(id, user_id)` FKs, DB-level `MemoryRevision` immutability triggers, and `memory_items` nullable owner link protection.
 - **Audit:** Created [PHASE_5B_INDEPENDENT_AUDIT.md](PHASE_5B_INDEPENDENT_AUDIT.md).
 
+### Phase 5C (Intelligent Memory Curation & Deterministic Admission Engine)
+- **Memory Curator (`backend/app/services/memory_curation.py`, `prompts.py`, `provider.py`):** Proposal-only `"memory_curator"` role using `ModelProvider.generate_structured()` with strict `extra="forbid"` schemas (`MemoryCandidateProposal`, `MemoryCurationProposal`) and untrusted-data framing.
+- **Deterministic Sensitivity Screening (`backend/app/services/memory_sensitivity.py`):** Regex + Luhn-validated screening for secrets, API keys, JWT/Bearer tokens, PEM keys, passwords, payment cards, government IDs, financial routing/IBANs, and medical disclosures.
+- **Admission Gate (`backend/app/services/memory_admission.py`):** Trusted provenance validation, owner-scoped duplicate/conflict detection, PostgreSQL `users` row-lock serialization for concurrent admission, explicit decisions (`ACCEPT`, `PENDING_CONFIRMATION`, `REJECT`, `DUPLICATE`, `CONFLICT`), and `confirm_candidate_memory()`.
+- **Documentation:** Created [PHASE_5C_MEMORY_CURATION_AND_ADMISSION.md](PHASE_5C_MEMORY_CURATION_AND_ADMISSION.md).
+
+### Phase 5D (Memory Retrieval & Safe Agent Context Injection)
+- **PostgreSQL FTS (`0008_phase5d_memory_fts`):** Added generated `search_vector` (`TSVECTOR`) and GIN index `ix_memory_items_search_vector` on `memory_items`.
+- **Retrieval, Ranking & Context (`memory_retrieval.py`, `memory_context.py`):** Owner-scoped lexical search, deterministic normalized ranking (`0.45*fts + 0.25*scope + 0.15*trust + 0.15*recency`), `MAX_RETRIEVED_MEMORIES=10`, `MAX_MEMORY_CONTEXT_TOKENS=1200` without mid-item truncation, conflict flagging, and retrieval access logging.
+- **Safe Agent Injection (`engine.py`, `prompts.py`):** Escaped `<untrusted_memory_context>` injection for `orchestrator`, `researcher`, `strategist`, and `planner` only (`verifier` strictly isolated).
+- **Documentation:** Created [PHASE_5D_MEMORY_RETRIEVAL_AND_CONTEXT.md](PHASE_5D_MEMORY_RETRIEVAL_AND_CONTEXT.md).
+
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 71 passed, 1 skipped (`test_live_gemini_smoke_test`, opt-in) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 16 passed against live PostgreSQL 16.16 (`paios_test`), including `0007_phase5b_audit_hardening` triggers, composite `ON DELETE SET NULL (<col>)` FKs, and concurrency |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 80 passed, 2 skipped (opt-in live Gemini tests) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 21 passed against live PostgreSQL 16.16 (`paios_test`), including `0008_phase5d_memory_fts` GIN index, 240+ row FTS perf, and concurrent retrieval/updates |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 49 source files |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 54 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
 | Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 5 passed in `src/test/App.test.tsx` (Vitest + Testing Library) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.49s |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-ulNU6YJK.js` in 1.47s |
 
 ## Known Limitations
 

@@ -17,6 +17,7 @@ from app.services.audit import record_audit_event
 from app.services.memory import (
     DEFAULT_SOURCE_TRUST_BY_PROVENANCE,
     MemoryNotFoundError,
+    MemoryPersistenceError,
     confirm_memory,
     create_memory,
     create_memory_relationship,
@@ -432,5 +433,97 @@ def confirm_candidate_memory(
     memory_id: uuid.UUID,
     confirm: bool = True,
 ) -> MemoryItem:
-    """Explicitly confirm or reject a pending memory candidate for the authenticated owner."""
-    return confirm_memory(db, user_id=user_id, memory_id=memory_id, confirm=confirm)
+    """Atomically and idempotently confirm or reject a pending memory candidate.
+
+    Revalidates ownership, status, expiration, sensitivity screening, duplicates, and
+    conflicts before activating. Confirmation records user confirmation of the candidate
+    without ever overwriting or deleting conflicting existing memories.
+    """
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(select(User.id).where(User.id == user_id).with_for_update())
+
+    item = db.scalar(
+        select(MemoryItem).where(MemoryItem.id == memory_id, MemoryItem.user_id == user_id)
+    )
+    if item is None:
+        raise MemoryNotFoundError("Memory item not found.")
+
+    # Idempotent return if already in the target confirmed/rejected state
+    if confirm and item.status == "active" and item.confirmation_status == "confirmed":
+        return item
+    if not confirm and item.status == "archived" and item.confirmation_status == "rejected":
+        return item
+
+    if item.status in ("archived", "superseded"):
+        raise MemoryPersistenceError(f"Memory in status '{item.status}' cannot be confirmed.")
+
+    now = datetime.now(UTC)
+    if item.expires_at is not None:
+        exp = item.expires_at if item.expires_at.tzinfo else item.expires_at.replace(tzinfo=UTC)
+        if exp <= now:
+            raise MemoryPersistenceError("Expired memory cannot be confirmed.")
+
+    if not confirm:
+        return confirm_memory(db, user_id=user_id, memory_id=memory_id, confirm=False)
+
+    # Re-run deterministic sensitivity screening
+    screening = screen_memory_sensitivity(title=item.title, content=item.content)
+    if screening.blocked:
+        confirm_memory(db, user_id=user_id, memory_id=memory_id, confirm=False)
+        record_audit_event(
+            db,
+            actor_id=user_id,
+            event_type="memory.confirmation_rejected_sensitive",
+            entity_type="memory_item",
+            entity_id=item.id,
+            metadata={"reason_codes": screening.reason_codes},
+        )
+        db.flush()
+        raise MemoryPersistenceError("Candidate rejected by sensitivity screening.")
+
+    # Re-check against other active memories belonging to the same user
+    other_actives = list(
+        db.scalars(
+            select(MemoryItem).where(
+                MemoryItem.user_id == user_id,
+                MemoryItem.id != item.id,
+                MemoryItem.status == "active",
+                (MemoryItem.expires_at.is_(None)) | (MemoryItem.expires_at > now),
+            )
+        ).all()
+    )
+    norm_item_content = _normalize_text(item.content)
+    norm_item_title = _normalize_text(item.title)
+
+    for other in other_actives:
+        if other.category == item.category and (
+            other.content_hash == item.content_hash
+            or _normalize_text(other.content) == norm_item_content
+        ):
+            raise MemoryPersistenceError("Duplicate active memory already exists.")
+
+    for other in other_actives:
+        same_title = bool(norm_item_title) and _normalize_text(other.title) == norm_item_title
+        if other.category == item.category and (
+            same_title or _are_values_contradictory(other.content, item.content)
+        ):
+            # Record contradicts link if not already present; preserve both records intact
+            from app.db.models import MemoryRelationship
+
+            existing_rel = db.scalar(
+                select(MemoryRelationship).where(
+                    MemoryRelationship.source_memory_id == item.id,
+                    MemoryRelationship.target_memory_id == other.id,
+                    MemoryRelationship.relation_type == "contradicts",
+                )
+            )
+            if existing_rel is None:
+                create_memory_relationship(
+                    db,
+                    user_id=user_id,
+                    source_memory_id=item.id,
+                    target_memory_id=other.id,
+                    relation_type="contradicts",
+                )
+
+    return confirm_memory(db, user_id=user_id, memory_id=memory_id, confirm=True)

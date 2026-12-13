@@ -4,6 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -47,6 +48,8 @@ from app.orchestration.state_machine import (
     transition_workflow,
 )
 from app.services.audit import record_audit_event
+from app.services.memory import MemoryNotFoundError
+from app.services.memory_context import build_workflow_memory_context
 
 
 def _fail_workflow(
@@ -117,6 +120,32 @@ def create_and_run_workflow(
     )
     db.flush()
 
+    # 0.5 Retrieve owner-scoped untrusted memory context (never injected into Verifier)
+    memory_payload = None
+    try:
+        mem_pkg = build_workflow_memory_context(
+            db,
+            user_id=user.id,
+            query=workflow.original_request,
+            workflow_id=workflow.id,
+            goal_id=goal_id,
+        )
+        memory_payload = mem_pkg.to_prompt_payload()
+    except MemoryNotFoundError as exc:
+        return _fail_workflow(db, workflow, reason=str(exc), error_class="MemoryNotFoundError")
+    except SQLAlchemyError:
+        raise
+    except Exception as exc:
+        record_audit_event(
+            db,
+            actor_id=user.id,
+            event_type="memory.retrieval_skipped",
+            entity_type="workflow",
+            entity_id=workflow.id,
+            metadata={"error_class": type(exc).__name__},
+        )
+        memory_payload = None
+
     # 1. VALIDATING: Orchestrator classifies request
     workflow.current_step = "orchestrator.classify"
     transition_workflow(
@@ -137,7 +166,10 @@ def create_and_run_workflow(
             ),
             response_schema=OrchestratorClassifyOutput,
             provider=active_provider,
-            user_prompt=build_untrusted_user_prompt(user_request=workflow.original_request),
+            user_prompt=build_untrusted_user_prompt(
+                user_request=workflow.original_request,
+                memory_context=memory_payload,
+            ),
         )
     except ProviderError as exc:
         return _fail_workflow(db, workflow, reason=str(exc), error_class=type(exc).__name__)
@@ -164,7 +196,10 @@ def create_and_run_workflow(
             ),
             response_schema=ResearcherOutput,
             provider=active_provider,
-            user_prompt=build_untrusted_user_prompt(user_request=workflow.original_request),
+            user_prompt=build_untrusted_user_prompt(
+                user_request=workflow.original_request,
+                memory_context=memory_payload,
+            ),
         )
 
         recommendation = "Proceed safely."
@@ -184,6 +219,7 @@ def create_and_run_workflow(
                 user_prompt=build_untrusted_user_prompt(
                     user_request=workflow.original_request,
                     context_data={"research_findings": research.findings},
+                    memory_context=memory_payload,
                 ),
             )
             recommendation = strategy.recommendation
@@ -203,6 +239,7 @@ def create_and_run_workflow(
             user_prompt=build_untrusted_user_prompt(
                 user_request=workflow.original_request,
                 context_data={"recommendation": recommendation},
+                memory_context=memory_payload,
             ),
         )
     except ProviderError as exc:
