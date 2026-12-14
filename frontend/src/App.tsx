@@ -9,6 +9,7 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { GoalsPage } from "./pages/GoalsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { MemoryPage } from "./pages/MemoryPage";
+import { PersonalContextPage } from "./pages/PersonalContextPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TasksPage } from "./pages/TasksPage";
@@ -144,6 +145,7 @@ export function App() {
         <DashboardPage user={state.user} onNavigate={setCurrentPage} />
       )}
       {currentPage === "workflows" && <WorkflowsPage />}
+      {currentPage === "personal-context" && <PersonalContextPage />}
       {currentPage === "memory" && <MemoryPage />}
       {currentPage === "goals" && <GoalsPage />}
       {currentPage === "projects" && <ProjectsPage />}

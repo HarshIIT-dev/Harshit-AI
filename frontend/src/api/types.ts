@@ -325,3 +325,167 @@ export interface IdentityProfileOverview {
   reserved_decisions: string[];
   updated_at: string | null;
 }
+
+export type ContextScope = "unified" | "career" | "learning" | "projects" | "personal";
+export type DomainName = "career" | "learning" | "projects" | "personal";
+
+export interface ContextProvenanceMetadata {
+  source_entity_type: string;
+  source_id: string;
+  provenance_type: string;
+  source_trust: string | null;
+  confirmation_state: string;
+  confidence: number | null;
+  updated_at: string | null;
+  eligibility_reason: string | null;
+}
+
+export interface UnifiedIdentityContext {
+  configured: boolean;
+  user_id: string;
+  preferred_name: string;
+  version: number | null;
+  background_summary: string;
+  skills: string[];
+  principles: string[];
+  preferences: Record<string, unknown>;
+  constraints: Record<string, unknown>;
+  reserved_decisions: string[];
+  provenance: ContextProvenanceMetadata;
+}
+
+export interface DomainContextSummary {
+  domain: DomainName;
+  goal_count: number;
+  milestone_count: number;
+  project_count: number;
+  task_count: number;
+  decision_count: number;
+  memory_count: number;
+  has_sufficient_context: boolean;
+}
+
+export interface ContextGoalItem {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  domain: DomainName;
+  status: string;
+  priority: string;
+  progress: number;
+  target_date: string | null;
+  provenance: ContextProvenanceMetadata;
+}
+
+export interface ContextMilestoneItem {
+  id: string;
+  goal_id: string;
+  title: string;
+  status: string;
+  position: number;
+  target_date: string | null;
+  completed_at: string | null;
+  provenance: ContextProvenanceMetadata;
+}
+
+export interface ContextProjectItem {
+  id: string;
+  name: string;
+  description: string;
+  goal_id: string | null;
+  domain: DomainName;
+  status: string;
+  priority: string;
+  start_date: string | null;
+  target_date: string | null;
+  architecture_summary: string | null;
+  technology_stack: string[];
+  current_blockers: string[];
+  next_actions: string[];
+  provenance: ContextProvenanceMetadata;
+}
+
+export interface ContextDecisionItem {
+  id: string;
+  project_id: string;
+  title: string;
+  description: string;
+  rationale: string;
+  status: string;
+  decided_at: string | null;
+  source_ref: string | null;
+  provenance: ContextProvenanceMetadata;
+}
+
+export interface ContextTaskItem {
+  id: string;
+  title: string;
+  description: string;
+  status: string;
+  priority: string;
+  project_id: string | null;
+  goal_id: string | null;
+  domain: DomainName;
+  due_date: string | null;
+  completed_at: string | null;
+  provenance: ContextProvenanceMetadata;
+}
+
+export interface ContextMemoryItem {
+  id: string;
+  category: string;
+  title: string;
+  content: string;
+  domain: DomainName;
+  project_id: string | null;
+  goal_id: string | null;
+  has_conflict: boolean;
+  conflicting_memory_ids: string[];
+  retrieval_score: number | null;
+  provenance: ContextProvenanceMetadata;
+}
+
+export interface MissingInformationItem {
+  area: string;
+  domain: DomainName | null;
+  reason: string;
+}
+
+export interface ContextContradictionItem {
+  memory_id: string;
+  conflicting_memory_id: string;
+  memory_title: string;
+  conflicting_memory_title: string;
+  relation_type: string;
+  resolution_status: string;
+}
+
+export interface ContextLimitsMetadata {
+  max_items_per_section: number;
+  max_serialized_bytes: number;
+  serialized_bytes: number;
+  omitted_counts: Record<string, number>;
+  omission_reasons: string[];
+  truncated_for_size: boolean;
+}
+
+export interface PersonalContextSnapshot {
+  schema_version: string;
+  generated_at: string;
+  read_only: boolean;
+  untrusted_memory_notice: string;
+  requested_scope: ContextScope;
+  selected_domains: DomainName[];
+  identity: UnifiedIdentityContext;
+  domain_summaries: DomainContextSummary[];
+  active_goals: ContextGoalItem[];
+  relevant_milestones: ContextMilestoneItem[];
+  associated_projects: ContextProjectItem[];
+  relevant_decisions: ContextDecisionItem[];
+  relevant_tasks: ContextTaskItem[];
+  relevant_memories: ContextMemoryItem[];
+  missing_information: MissingInformationItem[];
+  unresolved_contradictions: ContextContradictionItem[];
+  limits: ContextLimitsMetadata;
+}

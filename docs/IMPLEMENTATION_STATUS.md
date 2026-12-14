@@ -67,20 +67,25 @@
 ### Phase 5F (Memory Evaluation, Quality Assurance & Reliability Hardening)
 - **Evaluation Suite (`tests/evaluation/memory/`):** Added reproducible curation (16 cases), 54-scenario retrieval relevance (Precision@5, Recall@5, MRR, nDCG@5 across SQLite and PostgreSQL 16), prompt-injection/Verifier isolation, PostgreSQL 16 concurrency/immutability, and 1k/5k/10k scale latency + `EXPLAIN (ANALYZE, BUFFERS)` benchmarks.
 - **Verified Hardening Fix (`backend/app/services/memory_sensitivity.py`):** Strengthened `CREDENTIAL_ASSIGNMENT` regex to block `aws_secret`, `aws_access_key_id`, `private_key`, and `<prefix>_secret=` credential assignments.
-- **Documentation:** Created [PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md](PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md).
+- **Documentation:** Created [PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md](PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md) and [PHASE_5F_INDEPENDENT_AUDIT.md](PHASE_5F_INDEPENDENT_AUDIT.md).
+
+### Phase 6A (Personal Intelligence Foundation & Hybrid Context Architecture)
+- **Hybrid Context Coordinator (`backend/app/services/personal_context.py`, `schemas/personal_context.py`):** Implemented 4-layer read-only context assembly (`UnifiedIdentityContext`, domain scopes `unified`/`career`/`learning`/`projects`/`personal`, shared operational entities `Goal`/`GoalMilestone`/`Project`/`ProjectContext`/`ProjectDecision`/`Task`, and Phase 5D confirmed/unexpired memory integration) with zero new DB tables or migrations (ADR-011).
+- **Read-Only API & Frontend (`backend/app/api/v1/personal_context.py`, `frontend/src/pages/PersonalContextPage.tsx`):** Added `GET /api/v1/personal-context` with strict parameter rejection (`422`), fail-closed ownership checks (`404`), byte-budget trimming metadata, contradiction/missing-info reporting, and the `Personal Context` inspection page.
+- **Documentation:** Created [PHASE_6A_PERSONAL_INTELLIGENCE_FOUNDATION.md](PHASE_6A_PERSONAL_INTELLIGENCE_FOUNDATION.md) and [PHASE_6_ROADMAP.md](PHASE_6_ROADMAP.md).
 
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 83 passed, 2 skipped (opt-in live Gemini tests) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 22 passed against live PostgreSQL 16 (`paios_test`) |
-| Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -q` (in `backend/`) | **Passed** — 11 passed, 1 skipped (opt-in live Gemini curation eval) |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 87 passed, 2 skipped (opt-in live Gemini tests) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 24 passed against live PostgreSQL 16 (`paios_test`) |
+| Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -m "not perf" -q` (in `backend/`) | **Passed** — 10 passed, 1 skipped (opt-in live Gemini curation eval) |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests/backend ../tests/integration ../tests/evaluation` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 65 source files |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 68 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
-| Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 8 passed (`App.test.tsx` + `MemoryPage.test.tsx`) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-B_7iAZX6.js` in 2.48s |
+| Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 10 passed (`App.test.tsx`, `MemoryPage.test.tsx`, `PersonalContextPage.test.tsx`) |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-TWS_xlag.js` in 1.36s |
 
 ## Known Limitations
 
@@ -90,4 +95,4 @@
 
 ## Recommended Next Step
 
-Review and approve **Phase 5F** (`docs/PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md`) before proceeding to Phase 6.
+Review and approve **Phase 6A** (`docs/PHASE_6A_PERSONAL_INTELLIGENCE_FOUNDATION.md`) before proceeding to Phase 6B.

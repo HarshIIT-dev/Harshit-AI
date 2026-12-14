@@ -4,6 +4,7 @@ import type { UserProfile } from "../api/types";
 export type NavPage =
   | "dashboard"
   | "workflows"
+  | "personal-context"
   | "memory"
   | "goals"
   | "projects"
@@ -24,6 +25,7 @@ interface LayoutProps {
 const NAV_ITEMS: Array<{ id: NavPage; label: string }> = [
   { id: "dashboard", label: "Dashboard" },
   { id: "workflows", label: "Workflows" },
+  { id: "personal-context", label: "Personal Context" },
   { id: "memory", label: "Memory" },
   { id: "goals", label: "Goals" },
   { id: "projects", label: "Projects" },

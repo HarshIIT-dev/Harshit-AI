@@ -44,3 +44,8 @@
 ## ADR-010 — Separate Memory Curator Proposals from Deterministic Backend Admission
 **Decision:** The Phase 5 Memory Curator agent may only output structured Pydantic proposals (`MemoryCurationProposal`); a deterministic backend Admission Gate enforces sensitivity screening, provenance trust hierarchy, conflict detection, and user confirmation before persistence.
 **Reason:** Prevents prompt-injected or hallucinated model outputs from silently poisoning identity/memory or storing credentials/sensitive PII.
+
+## ADR-011 — Hybrid Personal Context Coordinator Without Duplicate Domain Tables (Phase 6A)
+**Decision:** Assemble the 4-layer Hybrid Personal Context (`Unified Identity`, `Domain Context`, `Shared Operational Context`, `Context Coordinator`) directly over existing Phase 1–5 tables (`IdentityProfile`, `Goal`, `GoalMilestone`, `Project`, `ProjectContext`, `ProjectDecision`, `Task`, `MemoryItem`, `MemoryRelationship`) via deterministic domain mapping (`Goal.category` + foreign-key associations), without creating new domain tables or a second memory retrieval engine.
+**Reason:** Avoids schema duplication and parallel CRUD systems while keeping Phase 6A strictly read-only, owner-scoped, and bounded.
+**Revisit when:** Phase 6B+ introduces domain-specific persistent configuration that cannot be represented on `Goal.category` or `IdentityProfile`.
