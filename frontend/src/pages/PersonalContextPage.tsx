@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type { ContextScope, PersonalContextSnapshot } from "../api/types";
 
@@ -8,25 +8,55 @@ const SCOPES: Array<{ id: ContextScope; label: string }> = [
   { id: "learning", label: "Learning" },
   { id: "projects", label: "Projects" },
   { id: "personal", label: "Personal" },
+  { id: "unclassified", label: "Unclassified" },
 ];
 
 export function PersonalContextPage() {
   const [scope, setScope] = useState<ContextScope>("unified");
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [snapshot, setSnapshot] = useState<PersonalContextSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const requestSeqRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(query);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [query]);
+
   const loadSnapshot = useCallback(async (selectedScope: ContextScope, searchQuery: string) => {
+    activeAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    activeAbortRef.current = controller;
+    const reqId = ++requestSeqRef.current;
+
     setLoading(true);
     setError(null);
+    setSnapshot(null);
     try {
-      const data = await api.getPersonalContext({
-        scope: selectedScope,
-        q: searchQuery.trim() || undefined,
-      });
+      const data = await api.getPersonalContext(
+        {
+          scope: selectedScope,
+          q: searchQuery.trim() || undefined,
+        },
+        controller?.signal,
+      );
+      if (reqId !== requestSeqRef.current) {
+        return;
+      }
       setSnapshot(data);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if (reqId !== requestSeqRef.current) {
+        return;
+      }
       setSnapshot(null);
       setError(
         err instanceof ApiError
@@ -34,13 +64,18 @@ export function PersonalContextPage() {
           : "Unable to load assembled personal context snapshot.",
       );
     } finally {
-      setLoading(false);
+      if (reqId === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void loadSnapshot(scope, query);
-  }, [loadSnapshot, scope, query]);
+    void loadSnapshot(scope, debouncedQuery);
+    return () => {
+      activeAbortRef.current?.abort();
+    };
+  }, [loadSnapshot, scope, debouncedQuery]);
 
   const omittedTotal = snapshot
     ? Object.values(snapshot.limits.omitted_counts).reduce((sum, n) => sum + n, 0)

@@ -70,22 +70,22 @@
 - **Documentation:** Created [PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md](PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md) and [PHASE_5F_INDEPENDENT_AUDIT.md](PHASE_5F_INDEPENDENT_AUDIT.md).
 
 ### Phase 6A (Personal Intelligence Foundation & Hybrid Context Architecture)
-- **Hybrid Context Coordinator (`backend/app/services/personal_context.py`, `schemas/personal_context.py`):** Implemented 4-layer read-only context assembly (`UnifiedIdentityContext`, domain scopes `unified`/`career`/`learning`/`projects`/`personal`, shared operational entities `Goal`/`GoalMilestone`/`Project`/`ProjectContext`/`ProjectDecision`/`Task`, and Phase 5D confirmed/unexpired memory integration) with zero new DB tables or migrations (ADR-011).
-- **Read-Only API & Frontend (`backend/app/api/v1/personal_context.py`, `frontend/src/pages/PersonalContextPage.tsx`):** Added `GET /api/v1/personal-context` with strict parameter rejection (`422`), fail-closed ownership checks (`404`), byte-budget trimming metadata, contradiction/missing-info reporting, and the `Personal Context` inspection page.
-- **Documentation:** Created [PHASE_6A_PERSONAL_INTELLIGENCE_FOUNDATION.md](PHASE_6A_PERSONAL_INTELLIGENCE_FOUNDATION.md) and [PHASE_6_ROADMAP.md](PHASE_6_ROADMAP.md).
+- **Hybrid Context Coordinator (`backend/app/services/personal_context.py`, `schemas/personal_context.py`):** Implemented 4-layer read-only context assembly (`UnifiedIdentityContext`, domain scopes `unified`/`career`/`learning`/`projects`/`personal`/`unclassified`, shared operational entities `Goal`/`GoalMilestone`/`Project`/`ProjectContext`/`ProjectDecision`/`Task`, and Phase 5D confirmed/unexpired memory integration) with zero new DB tables or migrations (ADR-011), explicit `unclassified` handling, and post-trim metadata/byte-budget synchronization.
+- **Read-Only API & Frontend (`backend/app/api/v1/personal_context.py`, `frontend/src/pages/PersonalContextPage.tsx`):** Added `GET /api/v1/personal-context` with strict parameter rejection (`422`), fail-closed ownership checks (`404`), exact serialized byte-budget trimming metadata, contradiction/missing-info reporting, and the `Personal Context` inspection page with `AbortController`/sequence-guarded domain switching and debounced search.
+- **Documentation:** Created [PHASE_6A_PERSONAL_INTELLIGENCE_FOUNDATION.md](PHASE_6A_PERSONAL_INTELLIGENCE_FOUNDATION.md), [PHASE_6A_INDEPENDENT_AUDIT.md](PHASE_6A_INDEPENDENT_AUDIT.md), and [PHASE_6_ROADMAP.md](PHASE_6_ROADMAP.md).
 
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 87 passed, 2 skipped (opt-in live Gemini tests) |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 89 passed, 2 skipped (opt-in live Gemini tests) |
 | PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 24 passed against live PostgreSQL 16 (`paios_test`) |
-| Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -m "not perf" -q` (in `backend/`) | **Passed** — 10 passed, 1 skipped (opt-in live Gemini curation eval) |
+| Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -q` (in `backend/`) | **Passed** — 11 passed, 1 skipped (opt-in live Gemini curation eval) |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests/backend ../tests/integration ../tests/evaluation` (in `backend/`) | **Passed** — All checks passed |
 | Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 68 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
-| Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 10 passed (`App.test.tsx`, `MemoryPage.test.tsx`, `PersonalContextPage.test.tsx`) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-TWS_xlag.js` in 1.36s |
+| Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 12 passed (`App.test.tsx`, `MemoryPage.test.tsx`, `PersonalContextPage.test.tsx`) |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-CJd-dwn-.js` in 1.29s |
 
 ## Known Limitations
 

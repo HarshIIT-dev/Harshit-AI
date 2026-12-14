@@ -238,19 +238,34 @@ def test_pg_retrieval_context_list_scale_benchmark(
                 "natural_broad": natural_broad,
             }
 
+    selective_uses_gin = any(
+        "ix_memory_items_search_vector" in line
+        for line in explain_lines["natural_selective"]
+    )
+    broad_uses_gin = any(
+        "ix_memory_items_search_vector" in line
+        for line in explain_lines["natural_broad"]
+    )
     report = {
         "scales": scale_results,
         "explain_10k": explain_lines,
+        "planner_observations": {
+            "selective_used_gin_index": selective_uses_gin,
+            "broad_used_gin_index": broad_uses_gin,
+            "note": (
+                "At 10k rows (~700 heap pages) for a single user, PostgreSQL's cost planner "
+                "may legitimately pick either Bitmap Index Scan on ix_memory_items_search_vector "
+                "or Seq Scan; both are preserved without forcing enable_seqscan=off."
+            ),
+        },
         "pool_checked_out_after": getattr(eval_pg_engine.pool, "checkedout", lambda: 0)(),
     }
     write_json_report(SCRATCH_REPORT_DIR / "phase5f_performance_metrics.json", report)
 
-    # Sanity SLO assertions on local Docker Postgres 16
+    # Sanity SLO assertions on local Docker Postgres 16 (correctness + latency, no forced plans)
     last = scale_results[-1]
-    assert last["retrieval_p95_ms"] < 100.0, last
-    assert last["context_p95_ms"] < 1000.0, last
-    assert last["list_p95_ms"] < 100.0, last
-    assert any(
-        "ix_memory_items_search_vector" in line
-        for line in explain_lines["natural_selective"]
-    ), explain_lines
+    assert last["retrieval_p95_ms"] < 40.0, last
+    assert last["context_p95_ms"] < 750.0, last
+    assert last["list_p95_ms"] < 60.0, last
+    assert any("Execution Time:" in line for line in explain_lines["natural_selective"])
+    assert any("Execution Time:" in line for line in explain_lines["natural_broad"])

@@ -33,7 +33,7 @@ flowchart TD
 ```
 
 - **Layer 1 (`UnifiedIdentityContext`):** Single user-level identity snapshot (never duplicated across domains).
-- **Layer 2 (`DomainName` / `ContextScope`):** `unified`, `career`, `learning`, `projects`, `personal`. Domain scopes filter out unrelated domains while preserving explicit `project_id` / `goal_id` / `task_id` links.
+- **Layer 2 (`DomainName` / `ContextScope`):** `unified`, `career`, `learning`, `projects`, `personal`, `unclassified`. Domain scopes filter out unrelated domains while preserving explicit `project_id` / `goal_id` / `task_id` links. Unlinked tasks, unlinked non-project memories, and tasks/memories with conflicting `goal_id`/`project_id` domains are explicitly classified as `unclassified` (never silently defaulted to `personal`).
 - **Layer 3 (`ContextGoalItem`, `ContextMilestoneItem`, `ContextProjectItem`, `ContextDecisionItem`, `ContextTaskItem`):** Ordered deterministically (`updated_at DESC, id ASC`) with provenance metadata (`confidence=None` where none exists).
 - **Layer 4 (`build_personal_context` in `backend/app/services/personal_context.py`):** Read-only coordinator returning `PersonalContextResponse` (`schema_version="1.0"`, `read_only=True`).
 
@@ -50,21 +50,21 @@ flowchart TD
   - Strictly read-only: zero DB inserts/updates/deletes (`record_access=False`), zero tool execution, zero approvals, and content-free structured logging (`correlation_id`, `scope`, counts, `serialized_bytes` only).
   - Database errors propagate cleanly rather than returning fake empty snapshots.
 - **Budgeting & Honesty:**
-  - Per-section limits (`max_items`) and byte budget (`max_serialized_bytes`) trim lowest-priority tails first and record exact `omitted_counts` and `omission_reasons` (`MAX_ITEMS_PER_SECTION`, `SERIALIZED_BYTE_BUDGET_EXCEEDED`).
-  - Missing identity/domain sections appear in `missing_information`; conflicting memories appear in `unresolved_contradictions` without merging.
+  - Per-section limits (`max_items`) and exact serialized UTF-8 byte budget (`max_serialized_bytes`) trim lowest-priority tails first (updating `limits.omitted_counts`, `limits.omission_reasons`, and `limits.truncated_for_size` *inside* the convergence loop so the final returned JSON never exceeds `max_serialized_bytes`).
+  - Derived `domain_summaries`, `missing_information`, and `unresolved_contradictions` are recomputed/pruned after trimming so no orphaned contradiction references or stale counts remain.
 
 ---
 
-## 4. Verification Results (Sequential Post-Edit Runs)
+## 4. Verification Results (Sequential Post-Remediation Runs)
 
 | Check | Scope | Result | Exit Code |
 | --- | --- | --- | --- |
 | `tests/integration` | PostgreSQL 16 `paios_test` (incl. `test_pg_phase6a_personal_context.py`) | **24 passed** | `0` |
-| `tests/backend` | Unit, auth, orchestration & Phase 6A API security tests | **87 passed, 2 skipped** (opt-in live Gemini) | `0` |
-| `tests/evaluation/memory -m "not perf"` | Deterministic memory QA & security suite | **10 passed, 1 skipped** (opt-in live Gemini) | `0` |
+| `tests/backend` | Unit, auth, orchestration & Phase 6A D-01..D-03 tests | **89 passed, 2 skipped** (opt-in live Gemini) | `0` |
+| `tests/evaluation/memory` | Full evaluation suite incl. 1k/5k/10k PG 16 benchmark | **11 passed, 1 skipped** (opt-in live Gemini) | `0` |
 | `ruff check` | `app`, `tests/backend`, `tests/integration`, `tests/evaluation` | **All checks passed** | `0` |
 | `mypy` | `app`, `tests/evaluation` | **0 issues in 68 source files** | `0` |
-| Frontend | `tsc -b --noEmit`, `vitest run`, `vite build` | **3 files / 10 tests passed**, build `1.36s` | `0` |
+| Frontend | `tsc -b --noEmit`, `vitest run`, `vite build` | **3 files / 12 tests passed**, build `1.29s` | `0` |
 
 ---
 

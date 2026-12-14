@@ -326,8 +326,14 @@ export interface IdentityProfileOverview {
   updated_at: string | null;
 }
 
-export type ContextScope = "unified" | "career" | "learning" | "projects" | "personal";
-export type DomainName = "career" | "learning" | "projects" | "personal";
+export type ContextScope =
+  | "unified"
+  | "career"
+  | "learning"
+  | "projects"
+  | "personal"
+  | "unclassified";
+export type DomainName = "career" | "learning" | "projects" | "personal" | "unclassified";
 
 export interface ContextProvenanceMetadata {
   source_entity_type: string;

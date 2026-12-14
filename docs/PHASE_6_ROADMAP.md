@@ -6,8 +6,8 @@
 
 ## Subphase Breakdown
 
-### Phase 6A — Personal Intelligence Foundation & Hybrid Context Architecture *(Complete)*
-- **Objective:** Establish the 4-layer read-only Hybrid Personal Context Coordinator (`unified`, `career`, `learning`, `projects`, `personal`), versioned Pydantic contract (`schema_version = "1.0"`), read-only `GET /api/v1/personal-context` API, and minimal `Personal Context` inspection UI.
+### Phase 6A — Personal Intelligence Foundation & Hybrid Context Architecture *(Remediated — Pending Review)*
+- **Objective:** Establish the 4-layer read-only Hybrid Personal Context Coordinator (`unified`, `career`, `learning`, `projects`, `personal`, `unclassified`), versioned Pydantic contract (`schema_version = "1.0"`), read-only `GET /api/v1/personal-context` API, and `Personal Context` inspection UI.
 - **Database Decision:** Reuses existing Phase 1–5 models (`IdentityProfile`, `Goal`, `GoalMilestone`, `Project`, `ProjectContext`, `ProjectDecision`, `Task`, `MemoryItem`, `MemoryRelationship`) with zero new tables or migrations.
 - **Explicit Exclusions:** No goal decomposition, autonomous planning, background monitoring, external integrations, or write endpoints.
 

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api } from "../api/client";
 import type { PersonalContextSnapshot } from "../api/types";
@@ -212,7 +212,10 @@ describe("PersonalContextPage", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Learning" }));
 
     await waitFor(() => {
-      expect(spy).toHaveBeenLastCalledWith({ scope: "learning", q: undefined });
+      expect(spy).toHaveBeenLastCalledWith(
+        { scope: "learning", q: undefined },
+        expect.any(AbortSignal),
+      );
       expect(screen.getByText(/No active goals in this scope\./)).toBeInTheDocument();
     });
   });
@@ -227,5 +230,130 @@ describe("PersonalContextPage", () => {
     await waitFor(() => {
       expect(screen.getByText(/Not authenticated/)).toBeInTheDocument();
     });
+  });
+
+  it("prevents stale earlier domain response from overwriting newer domain switch and handles error after switch", async () => {
+    let resolveCareer!: (val: PersonalContextSnapshot) => void;
+    let resolveLearning!: (val: PersonalContextSnapshot) => void;
+
+    const spy = vi
+      .spyOn(api, "getPersonalContext")
+      .mockResolvedValueOnce(makeSnapshot({ requested_scope: "unified" }))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveCareer = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLearning = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new ApiError(500, "Backend snapshot failed"));
+
+    render(<PersonalContextPage />);
+    await waitFor(() => {
+      expect(screen.getByText(/Staff AI Engineer Portfolio/)).toBeInTheDocument();
+    });
+
+    // Rapidly switch Career -> Learning
+    fireEvent.click(screen.getByRole("tab", { name: "Career" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Learning" }));
+
+    // Newer Learning request resolves first
+    resolveLearning(
+      makeSnapshot({
+        requested_scope: "learning",
+        selected_domains: ["learning"],
+        active_goals: [
+          {
+            id: "g-learn",
+            title: "Raft Distributed Labs",
+            description: "",
+            category: "learning",
+            domain: "learning",
+            status: "active",
+            priority: "high",
+            progress: 50,
+            target_date: null,
+            provenance: makeSnapshot().active_goals[0]!.provenance,
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Raft Distributed Labs/)).toBeInTheDocument();
+    });
+
+    // Stale Career request resolves AFTER Learning -> must NOT overwrite Learning
+    resolveCareer(
+      makeSnapshot({
+        requested_scope: "career",
+        selected_domains: ["career"],
+        active_goals: [
+          {
+            id: "g-stale-career",
+            title: "Stale Career Goal",
+            description: "",
+            category: "career",
+            domain: "career",
+            status: "active",
+            priority: "high",
+            progress: 10,
+            target_date: null,
+            provenance: makeSnapshot().active_goals[0]!.provenance,
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Raft Distributed Labs/)).toBeInTheDocument();
+      expect(screen.queryByText(/Stale Career Goal/)).not.toBeInTheDocument();
+    });
+
+    // Failed request after a successful switch clears old domain data & shows error
+    fireEvent.click(screen.getByRole("tab", { name: "Projects" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Backend snapshot failed/)).toBeInTheDocument();
+      expect(screen.queryByText(/Raft Distributed Labs/)).not.toBeInTheDocument();
+    });
+    expect(spy).toHaveBeenCalledTimes(4);
+  });
+
+  it("debounces search input and aborts on unmount cleanly", async () => {
+    vi.useFakeTimers();
+    const spy = vi.spyOn(api, "getPersonalContext").mockResolvedValue(makeSnapshot());
+
+    const { unmount } = render(<PersonalContextPage />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    const searchBox = screen.getByLabelText("Filter memories by keyword");
+    await act(async () => {
+      fireEvent.change(searchBox, { target: { value: "r" } });
+      fireEvent.change(searchBox, { target: { value: "ra" } });
+      fireEvent.change(searchBox, { target: { value: "raft" } });
+    });
+
+    // Not called yet before 250ms debounce
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(260);
+    });
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenLastCalledWith(
+      { scope: "unified", q: "raft" },
+      expect.any(AbortSignal),
+    );
+
+    unmount();
+    vi.useRealTimers();
   });
 });

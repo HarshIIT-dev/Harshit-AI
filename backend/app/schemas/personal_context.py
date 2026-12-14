@@ -8,8 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-ContextScope = Literal["unified", "career", "learning", "projects", "personal"]
-DomainName = Literal["career", "learning", "projects", "personal"]
+ContextScope = Literal["unified", "career", "learning", "projects", "personal", "unclassified"]
+DomainName = Literal["career", "learning", "projects", "personal", "unclassified"]
 
 
 class StrictContextModel(BaseModel):

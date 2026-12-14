@@ -322,7 +322,7 @@ def test_domain_filtering_memory_eligibility_contradictions_and_limits(
     assert tight_data.limits.truncated_for_size is True
     assert "SERIALIZED_BYTE_BUDGET_EXCEEDED" in tight_data.limits.omission_reasons
 
-    # Foreign goal_id must fail closed with 404
+    # Foreign goal_id, project_id, and task_id must all fail closed with 404
     idor_resp = authed.get(f"/api/v1/personal-context?goal_id={foreign_goal_id}")
     assert idor_resp.status_code == 404
 
@@ -347,3 +347,189 @@ def test_domain_filtering_memory_eligibility_contradictions_and_limits(
         db_err.scalar = monkeypatch_scalar  # type: ignore[method-assign]
         db_err.close()
     engine.dispose()
+
+
+def test_d01_unclassified_domain_and_conflicting_task_associations(
+    auth_client: tuple[TestClient, str],
+    test_db_url: str,
+) -> None:
+    """D-01: Unlinked/conflicting tasks & memories map to 'unclassified', never 'personal'."""
+    authed, _csrf = auth_client
+    owner_id = uuid.UUID(authed.get("/api/v1/auth/me").json()["id"])
+
+    engine = create_db_engine(test_db_url)
+    factory = create_session_factory(engine)
+    db = factory()
+    try:
+        learning_goal = Goal(user_id=owner_id, title="Study Raft", category="learning")
+        personal_goal = Goal(user_id=owner_id, title="Run Marathon", category="personal")
+        db.add_all([learning_goal, personal_goal])
+        db.flush()
+
+        standalone_proj = Project(
+            user_id=owner_id, goal_id=None, name="Standalone Engineering Repo"
+        )
+        db.add(standalone_proj)
+        db.flush()
+
+        # 1. Unlinked task -> unclassified
+        db.add(Task(user_id=owner_id, title="Unlinked Task"))
+        # 2. Task linked to project -> projects
+        db.add(
+            Task(
+                user_id=owner_id,
+                project_id=standalone_proj.id,
+                title="Project Linked Task",
+            )
+        )
+        # 3. Task linked to goal -> learning
+        db.add(
+            Task(
+                user_id=owner_id,
+                goal_id=learning_goal.id,
+                title="Goal Linked Task",
+            )
+        )
+        # 4. Task with conflicting goal (learning) and project (projects) -> unclassified
+        db.add(
+            Task(
+                user_id=owner_id,
+                goal_id=learning_goal.id,
+                project_id=standalone_proj.id,
+                title="Conflicting Scope Task",
+            )
+        )
+        # 5. Unlinked semantic memory -> unclassified
+        create_memory(
+            db,
+            user_id=owner_id,
+            category="semantic",
+            title="Unlinked Preference",
+            content="Prefers dark terminal themes.",
+            provenance_type="user_stated",
+            confirmation_status="confirmed",
+            status="active",
+        )
+        db.commit()
+
+        # Also create foreign project and task for HTTP 404 IDOR checks
+        other_id = _create_second_user(test_db_url, email="foreign-pt@example.com")
+        f_proj = Project(user_id=other_id, name="Foreign Proj")
+        db.add(f_proj)
+        db.flush()
+        f_task = Task(user_id=other_id, project_id=f_proj.id, title="Foreign Task")
+        db.add(f_task)
+        db.commit()
+        foreign_project_id, foreign_task_id = f_proj.id, f_task.id
+    finally:
+        db.close()
+        engine.dispose()
+
+    proj_idor = authed.get(f"/api/v1/personal-context?project_id={foreign_project_id}")
+    assert proj_idor.status_code == 404
+    assert authed.get(f"/api/v1/personal-context?task_id={foreign_task_id}").status_code == 404
+
+    # ?scope=personal must NOT include unlinked task or unlinked memory
+    pers = PersonalContextResponse.model_validate(
+        authed.get("/api/v1/personal-context?scope=personal").json()
+    )
+    assert pers.relevant_tasks == []
+    assert pers.relevant_memories == []
+
+    # ?scope=unclassified returns unlinked task, conflicting task, and unlinked memory
+    uncl = PersonalContextResponse.model_validate(
+        authed.get("/api/v1/personal-context?scope=unclassified").json()
+    )
+    assert {t.title for t in uncl.relevant_tasks} == {"Unlinked Task", "Conflicting Scope Task"}
+    conflict_task = next(t for t in uncl.relevant_tasks if t.title == "Conflicting Scope Task")
+    assert conflict_task.provenance.eligibility_reason == "CONFLICTING_GOAL_AND_PROJECT_DOMAINS"
+    assert [m.title for m in uncl.relevant_memories] == ["Unlinked Preference"]
+
+    # ?scope=learning includes Goal Linked Task, ?scope=projects includes Project Linked Task
+    learn = PersonalContextResponse.model_validate(
+        authed.get("/api/v1/personal-context?scope=learning").json()
+    )
+    assert [t.title for t in learn.relevant_tasks] == ["Goal Linked Task"]
+    proj_snap = PersonalContextResponse.model_validate(
+        authed.get("/api/v1/personal-context?scope=projects").json()
+    )
+    assert [t.title for t in proj_snap.relevant_tasks] == ["Project Linked Task"]
+
+
+def test_d02_d03_post_trim_metadata_non_ascii_and_orphaned_contradictions(
+    auth_client: tuple[TestClient, str],
+    test_db_url: str,
+) -> None:
+    """D-02/D-03: Summaries match post-trim arrays, contradictions prune cleanly."""
+    authed, _csrf = auth_client
+    owner_id = uuid.UUID(authed.get("/api/v1/auth/me").json()["id"])
+
+    engine = create_db_engine(test_db_url)
+    factory = create_session_factory(engine)
+    db = factory()
+    try:
+        upsert_identity_profile(
+            db,
+            user_id=owner_id,
+            preferred_name="Harshit",
+            background_summary="Distributed systems & AI architecture " * 40,
+            skills=["Python", "PostgreSQL", "Rust"] * 10,
+            principles=["Verify outcomes", "Protect privacy"] * 10,
+        )
+        g1 = Goal(user_id=owner_id, title="Goal 日本語 🚀 " + ("x" * 120), category="career")
+        db.add(g1)
+        db.flush()
+
+        # Seed two contradicting non-ASCII memories
+        m1 = create_memory(
+            db,
+            user_id=owner_id,
+            category="semantic",
+            title="Memory Alpha 日本語",
+            content="Alpha content " + ("あ" * 400),
+            provenance_type="user_stated",
+            confirmation_status="confirmed",
+            status="active",
+            goal_id=g1.id,
+        )
+        m2 = create_memory(
+            db,
+            user_id=owner_id,
+            category="semantic",
+            title="Memory Beta émoji 🎯",
+            content="Beta content " + ("é" * 400),
+            provenance_type="ai_inferred",
+            confirmation_status="confirmed",
+            status="active",
+            goal_id=g1.id,
+        )
+        create_memory_relationship(
+            db,
+            user_id=owner_id,
+            source_memory_id=m1.id,
+            target_memory_id=m2.id,
+            relation_type="contradicts",
+        )
+        db.commit()
+    finally:
+        db.close()
+        engine.dispose()
+
+    resp = authed.get("/api/v1/personal-context?scope=career&max_serialized_bytes=4096")
+    assert resp.status_code == 200
+    assert len(resp.content) <= 4096
+    parsed = PersonalContextResponse.model_validate(resp.json())
+    assert parsed.limits.serialized_bytes <= 4096
+    assert parsed.limits.truncated_for_size is True
+
+    # Domain summary must match actual retained counts after trimming
+    career_summary = next(s for s in parsed.domain_summaries if s.domain == "career")
+    assert career_summary.goal_count == len(parsed.active_goals)
+    assert career_summary.memory_count == len(parsed.relevant_memories)
+
+    # Zero orphaned contradiction references
+    retained_mem_ids = {m.id for m in parsed.relevant_memories}
+    for c in parsed.unresolved_contradictions:
+        assert c.memory_id in retained_mem_ids
+        assert c.conflicting_memory_id in retained_mem_ids
+

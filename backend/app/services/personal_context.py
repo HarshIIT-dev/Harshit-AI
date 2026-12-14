@@ -44,7 +44,13 @@ from app.services.memory_retrieval import retrieve_relevant_memories
 
 logger = logging.getLogger("paios.personal_context")
 
-ALL_DOMAINS: tuple[DomainName, ...] = ("career", "learning", "projects", "personal")
+ALL_DOMAINS: tuple[DomainName, ...] = (
+    "career",
+    "learning",
+    "projects",
+    "personal",
+    "unclassified",
+)
 
 _GOAL_CATEGORY_TO_DOMAIN: dict[str, DomainName] = {
     "career": "career",
@@ -68,9 +74,9 @@ _GOAL_CATEGORY_TO_DOMAIN: dict[str, DomainName] = {
 
 
 def resolve_goal_domain(category: str | None) -> DomainName:
-    """Deterministically map a Goal.category value to one of the four Phase 6 domains."""
+    """Deterministically map Goal.category to a Phase 6 domain or 'unclassified'."""
     normalized = (category or "").strip().lower()
-    return _GOAL_CATEGORY_TO_DOMAIN.get(normalized, "personal")
+    return _GOAL_CATEGORY_TO_DOMAIN.get(normalized, "unclassified")
 
 
 def _resolve_selected_domains(scope: ContextScope) -> list[DomainName]:
@@ -165,21 +171,122 @@ def _build_identity_layer(db: Session, *, user: User) -> UnifiedIdentityContext:
     )
 
 
+def _recompute_derived_metadata(
+    response: PersonalContextResponse,
+    *,
+    options: PersonalContextOptions,
+    selected_domains: list[DomainName],
+    goal_domain_map: dict[uuid.UUID, DomainName],
+    project_domain_map: dict[uuid.UUID, DomainName],
+    recompute_missing_info: bool = True,
+) -> None:
+    """Recompute contradictions, domain summaries, and missing_information from retained items."""
+    retained_mem_ids = {m.id for m in response.relevant_memories}
+    response.unresolved_contradictions = [
+        c
+        for c in response.unresolved_contradictions
+        if c.memory_id in retained_mem_ids and c.conflicting_memory_id in retained_mem_ids
+    ]
+
+    summaries: list[DomainContextSummary] = []
+    for dom in selected_domains:
+        g_cnt = sum(1 for g in response.active_goals if g.domain == dom)
+        m_cnt = sum(
+            1
+            for ms in response.relevant_milestones
+            if goal_domain_map.get(ms.goal_id) == dom
+        )
+        p_cnt = sum(1 for p in response.associated_projects if p.domain == dom)
+        t_cnt = sum(1 for t in response.relevant_tasks if t.domain == dom)
+        d_cnt = sum(
+            1
+            for d in response.relevant_decisions
+            if project_domain_map.get(d.project_id) == dom
+        )
+        mem_cnt = sum(1 for m in response.relevant_memories if m.domain == dom)
+        summaries.append(
+            DomainContextSummary(
+                domain=dom,
+                goal_count=g_cnt,
+                milestone_count=m_cnt,
+                project_count=p_cnt,
+                task_count=t_cnt,
+                decision_count=d_cnt,
+                memory_count=mem_cnt,
+                has_sufficient_context=(g_cnt + p_cnt + t_cnt + mem_cnt) > 0,
+            )
+        )
+    response.domain_summaries = summaries
+
+    if not recompute_missing_info:
+        return
+
+    missing_info: list[MissingInformationItem] = []
+    scope_domain: DomainName | None = options.scope if options.scope != "unified" else None
+    if not response.identity.configured:
+        missing_info.append(
+            MissingInformationItem(
+                area="identity",
+                reason=(
+                    "No active versioned IdentityProfile configured; "
+                    "using fallback User record."
+                ),
+            )
+        )
+    if options.include_goals and not response.active_goals:
+        missing_info.append(
+            MissingInformationItem(
+                area="goals",
+                domain=scope_domain,
+                reason="No active or paused goals found in the requested scope.",
+            )
+        )
+    if options.include_projects and not response.associated_projects:
+        missing_info.append(
+            MissingInformationItem(
+                area="projects",
+                domain=scope_domain,
+                reason="No active or paused projects found in the requested scope.",
+            )
+        )
+    if options.include_tasks and not response.relevant_tasks:
+        missing_info.append(
+            MissingInformationItem(
+                area="tasks",
+                domain=scope_domain,
+                reason="No pending or in-progress tasks found in the requested scope.",
+            )
+        )
+    if options.include_memories and not response.relevant_memories:
+        missing_info.append(
+            MissingInformationItem(
+                area="memories",
+                domain=scope_domain,
+                reason="No confirmed, active, non-expired memories matched the requested scope.",
+            )
+        )
+    response.missing_information = missing_info
+
+
 def _trim_response_to_byte_budget(
     response: PersonalContextResponse,
     *,
+    options: PersonalContextOptions,
+    selected_domains: list[DomainName],
+    goal_domain_map: dict[uuid.UUID, DomainName],
+    project_domain_map: dict[uuid.UUID, DomainName],
     omitted_counts: dict[str, int],
     omission_reasons: list[str],
 ) -> PersonalContextResponse:
-    """Trim non-identity sections if serialized JSON exceeds max_serialized_bytes."""
+    """Trim response sections to strictly satisfy max_serialized_bytes."""
     budget = response.limits.max_serialized_bytes
     truncated = False
 
     def _current_size(resp: PersonalContextResponse) -> int:
         return len(resp.model_dump_json().encode("utf-8"))
 
-    # Trim lowest-priority operational tails first without ever silently dropping identity
-    trim_order = (
+    # Primary trim order: operational & memory tails, keeping derived metadata synced
+    primary_trim_order = (
         "relevant_memories",
         "relevant_decisions",
         "relevant_tasks",
@@ -187,26 +294,74 @@ def _trim_response_to_byte_budget(
         "associated_projects",
         "active_goals",
     )
-    while _current_size(response) > budget:
+    secondary_trim_order = (
+        "unresolved_contradictions",
+        "missing_information",
+    )
+
+    def _sync_limits_and_measure() -> int:
+        response.limits.omitted_counts = omitted_counts
+        response.limits.omission_reasons = omission_reasons
+        response.limits.truncated_for_size = truncated
+        size = _current_size(response)
+        response.limits.serialized_bytes = size
+        return _current_size(response)
+
+    while _sync_limits_and_measure() > budget:
         removed_any = False
-        for field_name in trim_order:
+        for field_name in primary_trim_order:
             seq = getattr(response, field_name)
             if seq:
                 seq.pop()
                 omitted_counts[field_name] = omitted_counts.get(field_name, 0) + 1
                 truncated = True
+                if "SERIALIZED_BYTE_BUDGET_EXCEEDED" not in omission_reasons:
+                    omission_reasons.append("SERIALIZED_BYTE_BUDGET_EXCEEDED")
+                removed_any = True
+                _recompute_derived_metadata(
+                    response,
+                    options=options,
+                    selected_domains=selected_domains,
+                    goal_domain_map=goal_domain_map,
+                    project_domain_map=project_domain_map,
+                    recompute_missing_info=True,
+                )
+                break
+        if removed_any:
+            continue
+
+        for field_name in secondary_trim_order:
+            seq = getattr(response, field_name)
+            if seq:
+                seq.pop()
+                omitted_counts[field_name] = omitted_counts.get(field_name, 0) + 1
+                truncated = True
+                if "SERIALIZED_BYTE_BUDGET_EXCEEDED" not in omission_reasons:
+                    omission_reasons.append("SERIALIZED_BYTE_BUDGET_EXCEEDED")
                 removed_any = True
                 break
         if not removed_any:
             break
 
-    if truncated and "SERIALIZED_BYTE_BUDGET_EXCEEDED" not in omission_reasons:
-        omission_reasons.append("SERIALIZED_BYTE_BUDGET_EXCEEDED")
+    # Last-resort identity field truncation if identity payload alone exceeds tight budget
+    if _sync_limits_and_measure() > budget:
+        truncated = True
+        if "SERIALIZED_BYTE_BUDGET_EXCEEDED" not in omission_reasons:
+            omission_reasons.append("SERIALIZED_BYTE_BUDGET_EXCEEDED")
+        if "IDENTITY_FIELDS_TRUNCATED_FOR_BYTE_BUDGET" not in omission_reasons:
+            omission_reasons.append("IDENTITY_FIELDS_TRUNCATED_FOR_BYTE_BUDGET")
+        for attr in ("reserved_decisions", "constraints", "preferences", "principles", "skills"):
+            if _sync_limits_and_measure() <= budget:
+                break
+            val = getattr(response.identity, attr)
+            if val:
+                setattr(response.identity, attr, {} if isinstance(val, dict) else [])
+                omitted_counts[f"identity.{attr}"] = len(val)
+        if _sync_limits_and_measure() > budget and response.identity.background_summary:
+            omitted_counts["identity.background_summary"] = 1
+            response.identity.background_summary = ""
 
-    response.limits.omitted_counts = omitted_counts
-    response.limits.omission_reasons = omission_reasons
-    response.limits.truncated_for_size = truncated
-    response.limits.serialized_bytes = _current_size(response)
+    _sync_limits_and_measure()
     return response
 
 
@@ -303,16 +458,30 @@ def build_personal_context(
         ).all()
     )
     task_domain_map: dict[uuid.UUID, DomainName] = {}
+    task_domain_reason: dict[uuid.UUID, str] = {}
     for t in all_tasks:
-        if t.goal_id is not None and t.goal_id in goal_domain_map:
-            task_domain_map[t.id] = goal_domain_map[t.goal_id]
-        elif t.project_id is not None and t.project_id in project_domain_map:
-            task_domain_map[t.id] = project_domain_map[t.project_id]
+        g_dom = goal_domain_map.get(t.goal_id) if t.goal_id is not None else None
+        p_dom = project_domain_map.get(t.project_id) if t.project_id is not None else None
+        if g_dom is not None and p_dom is not None:
+            if g_dom == p_dom:
+                task_domain_map[t.id] = g_dom
+                task_domain_reason[t.id] = "OPEN_OPERATIONAL_TASK"
+            else:
+                task_domain_map[t.id] = "unclassified"
+                task_domain_reason[t.id] = "CONFLICTING_GOAL_AND_PROJECT_DOMAINS"
+        elif g_dom is not None:
+            task_domain_map[t.id] = g_dom
+            task_domain_reason[t.id] = "OPEN_OPERATIONAL_TASK"
+        elif p_dom is not None:
+            task_domain_map[t.id] = p_dom
+            task_domain_reason[t.id] = "OPEN_OPERATIONAL_TASK"
         else:
-            task_domain_map[t.id] = "personal"
+            task_domain_map[t.id] = "unclassified"
+            task_domain_reason[t.id] = "UNLINKED_OR_AMBIGUOUS_DOMAIN"
 
     if owned_task is not None and owned_task.id not in task_domain_map:
-        task_domain_map[owned_task.id] = "personal"
+        task_domain_map[owned_task.id] = "unclassified"
+        task_domain_reason[owned_task.id] = "UNLINKED_OR_AMBIGUOUS_DOMAIN"
 
     eligible_tasks: list[Task] = []
     for t in all_tasks:
@@ -403,16 +572,20 @@ def build_personal_context(
     selected_memory_items: list[ContextMemoryItem] = []
     contradiction_items: list[ContextContradictionItem] = []
 
-    def _infer_memory_domain(mem: MemoryItem) -> DomainName:
-        if mem.goal_id is not None and mem.goal_id in goal_domain_map:
-            return goal_domain_map[mem.goal_id]
-        if mem.project_id is not None and mem.project_id in project_domain_map:
-            return project_domain_map[mem.project_id]
+    def _infer_memory_domain(mem: MemoryItem) -> tuple[DomainName, str]:
+        g_dom = goal_domain_map.get(mem.goal_id) if mem.goal_id is not None else None
+        p_dom = project_domain_map.get(mem.project_id) if mem.project_id is not None else None
+        if g_dom is not None and p_dom is not None:
+            if g_dom == p_dom:
+                return g_dom, "CONFIRMED_ACTIVE_UNEXPIRED"
+            return "unclassified", "CONFIRMED_ACTIVE_UNEXPIRED_CONFLICTING_SCOPE"
+        if g_dom is not None:
+            return g_dom, "CONFIRMED_ACTIVE_UNEXPIRED"
+        if p_dom is not None:
+            return p_dom, "CONFIRMED_ACTIVE_UNEXPIRED"
         if mem.category == "project":
-            return "projects"
-        if mem.category == "goal":
-            return "personal"
-        return "personal"
+            return "projects", "CONFIRMED_ACTIVE_UNEXPIRED"
+        return "unclassified", "CONFIRMED_ACTIVE_UNEXPIRED_UNLINKED"
 
     if options.include_memories:
         mem_records: list[tuple[MemoryItem, float | None, list[uuid.UUID]]] = []
@@ -460,26 +633,28 @@ def build_personal_context(
                 mem_records.append((m, None, c_map.get(m.id, [])))
 
         domain_filtered_mems: list[
-            tuple[MemoryItem, float | None, list[uuid.UUID], DomainName]
+            tuple[MemoryItem, float | None, list[uuid.UUID], DomainName, str]
         ] = []
         for mem, score, conflict_ids in mem_records:
-            m_domain = _infer_memory_domain(mem)
+            m_domain, m_elig_reason = _infer_memory_domain(mem)
             if (
                 options.scope == "unified"
                 or m_domain in selected_domain_set
                 or (options.project_id is not None and mem.project_id == options.project_id)
                 or (options.goal_id is not None and mem.goal_id == options.goal_id)
             ):
-                domain_filtered_mems.append((mem, score, conflict_ids, m_domain))
+                domain_filtered_mems.append((mem, score, conflict_ids, m_domain, m_elig_reason))
 
         if len(domain_filtered_mems) > limit:
             omitted_counts["relevant_memories"] = len(domain_filtered_mems) - limit
             if "MAX_ITEMS_PER_SECTION" not in omission_reasons:
                 omission_reasons.append("MAX_ITEMS_PER_SECTION")
 
-        mem_title_map: dict[uuid.UUID, str] = {m.id: m.title for m, _, _, _ in domain_filtered_mems}
+        mem_title_map: dict[uuid.UUID, str] = {
+            m.id: m.title for m, _, _, _, _ in domain_filtered_mems
+        }
         seen_conflict_pairs: set[tuple[str, str]] = set()
-        for mem, score, conflict_ids, m_domain in domain_filtered_mems[:limit]:
+        for mem, score, conflict_ids, m_domain, m_elig_reason in domain_filtered_mems[:limit]:
             selected_memory_items.append(
                 ContextMemoryItem(
                     id=mem.id,
@@ -500,7 +675,7 @@ def build_personal_context(
                         confirmation_state=mem.confirmation_status,
                         confidence=round(float(mem.confidence), 4),
                         updated_at=mem.updated_at,
-                        eligibility_reason="CONFIRMED_ACTIVE_UNEXPIRED",
+                        eligibility_reason=m_elig_reason,
                     ),
                 )
             )
@@ -650,94 +825,25 @@ def build_personal_context(
                 confirmation_state="confirmed",
                 confidence=None,
                 updated_at=t.updated_at,
-                eligibility_reason="OPEN_OPERATIONAL_TASK",
+                eligibility_reason=task_domain_reason.get(t.id, "OPEN_OPERATIONAL_TASK"),
             ),
         )
         for t in selected_tasks
     ]
-
-    domain_summaries: list[DomainContextSummary] = []
-    for dom in selected_domains:
-        g_cnt = sum(1 for g in goal_dtos if g.domain == dom)
-        m_cnt = sum(
-            1 for ms in milestone_dtos if goal_domain_map.get(ms.goal_id) == dom
-        )
-        p_cnt = sum(1 for p in project_dtos if p.domain == dom)
-        t_cnt = sum(1 for t in task_dtos if t.domain == dom)
-        d_cnt = sum(
-            1 for d in decision_dtos if project_domain_map.get(d.project_id) == dom
-        )
-        mem_cnt = sum(1 for m in selected_memory_items if m.domain == dom)
-        domain_summaries.append(
-            DomainContextSummary(
-                domain=dom,
-                goal_count=g_cnt,
-                milestone_count=m_cnt,
-                project_count=p_cnt,
-                task_count=t_cnt,
-                decision_count=d_cnt,
-                memory_count=mem_cnt,
-                has_sufficient_context=(g_cnt + p_cnt + t_cnt + mem_cnt) > 0,
-            )
-        )
-
-    missing_info: list[MissingInformationItem] = []
-    if not identity.configured:
-        missing_info.append(
-            MissingInformationItem(
-                area="identity",
-                reason=(
-                    "No active versioned IdentityProfile configured; "
-                    "using fallback User record."
-                ),
-            )
-        )
-    if options.include_goals and not goal_dtos:
-        missing_info.append(
-            MissingInformationItem(
-                area="goals",
-                domain=options.scope if options.scope != "unified" else None,
-                reason="No active or paused goals found in the requested scope.",
-            )
-        )
-    if options.include_projects and not project_dtos:
-        missing_info.append(
-            MissingInformationItem(
-                area="projects",
-                domain=options.scope if options.scope != "unified" else None,
-                reason="No active or paused projects found in the requested scope.",
-            )
-        )
-    if options.include_tasks and not task_dtos:
-        missing_info.append(
-            MissingInformationItem(
-                area="tasks",
-                domain=options.scope if options.scope != "unified" else None,
-                reason="No pending or in-progress tasks found in the requested scope.",
-            )
-        )
-    if options.include_memories and not selected_memory_items:
-        missing_info.append(
-            MissingInformationItem(
-                area="memories",
-                domain=options.scope if options.scope != "unified" else None,
-                reason="No confirmed, active, non-expired memories matched the requested scope.",
-            )
-        )
 
     response = PersonalContextResponse(
         generated_at=now,
         requested_scope=options.scope,
         selected_domains=selected_domains,
         identity=identity,
-        domain_summaries=domain_summaries,
+        domain_summaries=[],
         active_goals=goal_dtos,
         relevant_milestones=milestone_dtos,
         associated_projects=project_dtos,
         relevant_decisions=decision_dtos,
         relevant_tasks=task_dtos,
         relevant_memories=selected_memory_items,
-        missing_information=missing_info,
+        missing_information=[],
         unresolved_contradictions=contradiction_items,
         limits=ContextLimitsMetadata(
             max_items_per_section=limit,
@@ -748,8 +854,20 @@ def build_personal_context(
             truncated_for_size=False,
         ),
     )
+    _recompute_derived_metadata(
+        response,
+        options=options,
+        selected_domains=selected_domains,
+        goal_domain_map=goal_domain_map,
+        project_domain_map=project_domain_map,
+        recompute_missing_info=True,
+    )
     final_response = _trim_response_to_byte_budget(
         response,
+        options=options,
+        selected_domains=selected_domains,
+        goal_domain_map=goal_domain_map,
+        project_domain_map=project_domain_map,
         omitted_counts=omitted_counts,
         omission_reasons=omission_reasons,
     )

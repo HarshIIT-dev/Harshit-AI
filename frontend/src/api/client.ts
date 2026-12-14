@@ -437,11 +437,14 @@ export const api = {
   deleteMemoryPermanently: (id: string) =>
     request<void>(`/api/v1/memories/${id}`, { method: "DELETE" }),
 
-  getPersonalContext: (params?: {
-    scope?: ContextScope;
-    q?: string;
-    max_items?: number;
-  }) => {
+  getPersonalContext: (
+    params?: {
+      scope?: ContextScope;
+      q?: string;
+      max_items?: number;
+    },
+    signal?: AbortSignal,
+  ) => {
     const search = new URLSearchParams();
     if (params?.scope) search.set("scope", params.scope);
     if (params?.q) search.set("q", params.q);
@@ -449,6 +452,7 @@ export const api = {
     const qs = search.toString();
     return request<PersonalContextSnapshot>(
       qs ? `/api/v1/personal-context?${qs}` : "/api/v1/personal-context",
+      signal ? { signal } : undefined,
     );
   },
 };
