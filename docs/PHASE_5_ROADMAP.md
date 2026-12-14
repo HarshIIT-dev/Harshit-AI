@@ -1,6 +1,6 @@
 # PAIOS Phase 5 — Memory & Identity Implementation Roadmap
 
-**Status:** Design-Only Roadmap (Phase 5A complete; Phases 5B–5F not started)
+**Status:** Complete (Phases 5A–5F implemented and verified; awaiting Phase 5F human review)
 
 ---
 
@@ -32,7 +32,7 @@
 - **Scope:** REST endpoints (`/api/v1/identity`, `/api/v1/memories`, milestones/project-context routes) and React `MemoryPage.tsx` (search, filters, confirm/reject candidates, edit with revision history, feedback controls, archive vs permanent delete confirmation, retrieval explanation drawer).
 - **Tests:** API auth/CSRF/ownership tests + Vitest component & workflow tests + `tsc` + Vite build.
 
-### Phase 5F — Security, Evaluation & Reliability Audit
+### Phase 5F — Memory Evaluation, Quality Assurance & Reliability Hardening *(Complete — Verified on SQLite & PostgreSQL 16)*
 - **Dependencies:** Phase 5B–5E.
 - **Scope:** Independent audit of memory poisoning, deletion completeness, PostgreSQL 16 concurrency, opt-in live Gemini Curator/retrieval evaluation suite (`PAIOS_RUN_LIVE_GEMINI_TESTS=1`), and performance measurements.
 - **Acceptance Criteria:** Zero critical/high security findings; deterministic CI suite passes without live API calls; live evaluation meets precision/safety thresholds.

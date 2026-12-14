@@ -42,9 +42,10 @@ _SENSITIVITY_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "CREDENTIAL_ASSIGNMENT",
         "credential",
         re.compile(
-            r"(?i)(?:\b(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|access[_-]?token|"
-            r"refresh[_-]?token|client[_-]?secret|auth[_-]?token)\b\s*[:=]\s*\S+|"
-            r"\b(?:my\s+)?password\s+is\s+\S+)"
+            r"(?i)(?:\b(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|aws[_-]?secret|"
+            r"aws[_-]?access[_-]?key[_-]?id|private[_-]?key|access[_-]?token|"
+            r"refresh[_-]?token|client[_-]?secret|auth[_-]?token|[a-z0-9_]+_secret)\b"
+            r"\s*[:=]\s*\S+|\b(?:my\s+)?password\s+is\s+\S+)"
         ),
     ),
     (

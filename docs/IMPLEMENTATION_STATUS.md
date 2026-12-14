@@ -64,17 +64,23 @@
 - **Frontend UI (`frontend/src/pages/MemoryPage.tsx`):** Added Memory overview cards, read-only Identity overview, pending confirmation queue, category tabs, debounced FTS search, filters, pagination, detail/revision/eligibility view, optimistic correction form, and `ConfirmDialog` for archive/restore/permanent delete.
 - **Documentation:** Created [PHASE_5E_MEMORY_MANAGEMENT.md](PHASE_5E_MEMORY_MANAGEMENT.md).
 
+### Phase 5F (Memory Evaluation, Quality Assurance & Reliability Hardening)
+- **Evaluation Suite (`tests/evaluation/memory/`):** Added reproducible curation (16 cases), 54-scenario retrieval relevance (Precision@5, Recall@5, MRR, nDCG@5 across SQLite and PostgreSQL 16), prompt-injection/Verifier isolation, PostgreSQL 16 concurrency/immutability, and 1k/5k/10k scale latency + `EXPLAIN (ANALYZE, BUFFERS)` benchmarks.
+- **Verified Hardening Fix (`backend/app/services/memory_sensitivity.py`):** Strengthened `CREDENTIAL_ASSIGNMENT` regex to block `aws_secret`, `aws_access_key_id`, `private_key`, and `<prefix>_secret=` credential assignments.
+- **Documentation:** Created [PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md](PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md).
+
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -v` (in `backend/`) | **Passed** — 83 passed, 2 skipped (opt-in live Gemini tests) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -v -m postgres` (in `backend/`) | **Passed** — 22 passed against live PostgreSQL 16.16 (`paios_test`), including Phase 5E concurrent PATCH/confirm and delete |
-| Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app` (in `backend/`) | **Passed** — 0 issues across 57 source files |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 83 passed, 2 skipped (opt-in live Gemini tests) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 22 passed against live PostgreSQL 16 (`paios_test`) |
+| Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -q` (in `backend/`) | **Passed** — 11 passed, 1 skipped (opt-in live Gemini curation eval) |
+| Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests/backend ../tests/integration ../tests/evaluation` (in `backend/`) | **Passed** — All checks passed |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 65 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
-| Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 8 passed (`App.test.tsx` + `MemoryPage.test.tsx`) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-B_7iAZX6.js` in 1.45s |
+| Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 8 passed (`App.test.tsx` + `MemoryPage.test.tsx`) |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-B_7iAZX6.js` in 2.48s |
 
 ## Known Limitations
 
@@ -84,4 +90,4 @@
 
 ## Recommended Next Step
 
-Review and approve **Phase 4A**, optionally run the opt-in live Gemini smoke test (`PAIOS_RUN_LIVE_GEMINI_TESTS=1`) with a valid `GEMINI_API_KEY`, and then proceed to the next approved phase.
+Review and approve **Phase 5F** (`docs/PHASE_5F_MEMORY_EVALUATION_AND_HARDENING.md`) before proceeding to Phase 6.

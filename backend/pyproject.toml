@@ -38,12 +38,13 @@ testpaths = ["../tests/backend"]
 addopts = "-q"
 markers = [
     "postgres: PostgreSQL 16 integration, concurrency, and failure tests",
+    "perf: PostgreSQL 16 performance and scale benchmarks",
 ]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["app", "../tests/backend", "../tests/integration"]
+src = ["app", "../tests/backend", "../tests/integration", "../tests/evaluation"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
