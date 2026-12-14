@@ -495,3 +495,128 @@ export interface PersonalContextSnapshot {
   unresolved_contradictions: ContextContradictionItem[];
   limits: ContextLimitsMetadata;
 }
+
+export type GoalHealthState =
+  | "HEALTHY"
+  | "AT_RISK"
+  | "BLOCKED"
+  | "OVERDUE"
+  | "COMPLETED"
+  | "NEEDS_INFORMATION";
+
+export type GoalProposalStatus =
+  | "DRAFTED"
+  | "VALIDATING"
+  | "READY_FOR_REVIEW"
+  | "APPROVED"
+  | "REJECTED"
+  | "EXPIRED"
+  | "APPLIED"
+  | "FAILED";
+
+export type MilestoneStatus = "pending" | "in_progress" | "blocked" | "completed" | "skipped";
+
+export interface SuccessCriterion {
+  criterion_id: string;
+  criterion_type: "boolean" | "numeric" | "count" | "date" | "evidence";
+  description: string;
+  metric_name?: string | null;
+  target_value?: number | null;
+  unit?: string | null;
+  target_date?: string | null;
+  required_evidence?: string | null;
+}
+
+export interface ProposedMilestone {
+  proposal_milestone_id: string;
+  title: string;
+  description: string;
+  parent_proposal_milestone_id: string | null;
+  position: number;
+  weight: number;
+  success_criteria: SuccessCriterion[];
+  evidence_requirements: string[];
+  target_date: string | null;
+  estimated_effort_hours: number | null;
+  depends_on: string[];
+  provenance_type: string;
+  confidence: number | null;
+}
+
+export interface GoalProposal {
+  id: string;
+  goal_id: string;
+  goal_version_at_creation: number;
+  proposal_version: number;
+  status: GoalProposalStatus;
+  model_provider: string;
+  model_name: string;
+  proposal_json: {
+    outcome_summary?: string;
+    milestones?: ProposedMilestone[];
+    missing_information?: string[];
+    risks_and_blockers?: string[];
+  };
+  validation_summary_json: Record<string, unknown>;
+  missing_information_json: string[];
+  failure_reason: string | null;
+  expires_at: string;
+  approved_at: string | null;
+  applied_at: string | null;
+  created_at: string;
+  updated_at: string;
+  is_stale: boolean;
+}
+
+export interface GoalProgress {
+  goal_id: string;
+  measurable: boolean;
+  progress_state: "not_yet_measurable" | "in_progress" | "completed";
+  completion_percentage: number | null;
+  evidence_completeness: number | null;
+  dependency_readiness: number | null;
+  total_milestones: number;
+  completed_count: number;
+  in_progress_count: number;
+  blocked_count: number;
+  pending_count: number;
+  skipped_count: number;
+  awaiting_evidence_count: number;
+  ready_for_review_count: number;
+  formula_note: string;
+}
+
+export interface GoalHealth {
+  goal_id: string;
+  health_state: GoalHealthState;
+  explanation: string;
+  underlying_facts: string[];
+  affected_milestone_ids: string[];
+}
+
+export interface GoalMilestoneDetail {
+  id: string;
+  goal_id: string;
+  parent_milestone_id: string | null;
+  title: string;
+  description: string;
+  status: MilestoneStatus;
+  weight: number;
+  success_criteria_json: SuccessCriterion[];
+  evidence_status: "none" | "awaiting_evidence" | "ready_for_review" | "verified";
+  evidence_json: Array<{ summary: string; reference?: string | null; submitted_at: string }>;
+  estimated_effort_hours: number | null;
+  provenance_type: string;
+  target_date: string | null;
+  completed_at: string | null;
+  position: number;
+  depends_on_milestone_ids: string[];
+}
+
+export interface MilestoneDependencyGraph {
+  goal_id: string;
+  milestones: GoalMilestoneDetail[];
+  edges: Array<{ id: string; milestone_id: string; depends_on_milestone_id: string }>;
+  topological_order: string[];
+  has_cycle: boolean;
+}

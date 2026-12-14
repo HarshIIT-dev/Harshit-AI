@@ -104,6 +104,9 @@ class Goal(Base):
     priority: Mapped[str] = mapped_column(String(32), nullable=False, default="medium")
     target_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -117,6 +120,7 @@ class Goal(Base):
 
     __table_args__ = (
         CheckConstraint("progress >= 0 AND progress <= 100", name="goal_progress_range"),
+        CheckConstraint("version >= 1", name="goal_version_positive"),
         CheckConstraint(
             "status IN ('active', 'paused', 'completed', 'archived')",
             name="goal_status",
@@ -626,9 +630,26 @@ class GoalMilestone(Base):
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     goal_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    parent_milestone_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    weight: Mapped[float] = mapped_column(Float, nullable=False, default=1.0, server_default="1.0")
+    success_criteria_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    evidence_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="none", server_default="none"
+    )
+    evidence_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    estimated_effort_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
+    provenance_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="user_stated", server_default="user_stated"
+    )
     target_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -646,13 +667,120 @@ class GoalMilestone(Base):
             ondelete="CASCADE",
             name="fk_goal_milestones_goal_user",
         ),
+        UniqueConstraint("id", "user_id", name="uq_goal_milestones_id_user"),
+        UniqueConstraint("id", "goal_id", "user_id", name="uq_goal_milestones_id_goal_user"),
         CheckConstraint(
-            "status IN ('pending', 'in_progress', 'completed', 'skipped')",
+            "status IN ('pending', 'in_progress', 'blocked', 'completed', 'skipped')",
             name="goal_milestone_status",
         ),
+        CheckConstraint(
+            "evidence_status IN ('none', 'awaiting_evidence', 'ready_for_review', 'verified')",
+            name="goal_milestone_evidence_status",
+        ),
+        CheckConstraint("weight >= 0.0", name="goal_milestone_weight_non_negative"),
         CheckConstraint("position >= 0", name="goal_milestone_position_non_negative"),
         Index("ix_goal_milestones_goal_position", "goal_id", "position"),
         Index("ix_goal_milestones_user", "user_id"),
+    )
+
+
+class GoalMilestoneDependency(Base):
+    """Normalized prerequisite relationship between milestones in the same goal."""
+
+    __tablename__ = "goal_milestone_dependencies"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    goal_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    milestone_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    depends_on_milestone_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["milestone_id", "goal_id", "user_id"],
+            ["goal_milestones.id", "goal_milestones.goal_id", "goal_milestones.user_id"],
+            ondelete="CASCADE",
+            name="fk_goal_dep_milestone_owner",
+        ),
+        ForeignKeyConstraint(
+            ["depends_on_milestone_id", "goal_id", "user_id"],
+            ["goal_milestones.id", "goal_milestones.goal_id", "goal_milestones.user_id"],
+            ondelete="CASCADE",
+            name="fk_goal_dep_prereq_owner",
+        ),
+        CheckConstraint(
+            "milestone_id != depends_on_milestone_id",
+            name="goal_milestone_no_self_dep",
+        ),
+        UniqueConstraint(
+            "milestone_id",
+            "depends_on_milestone_id",
+            name="uq_goal_milestone_dep_pair",
+        ),
+        Index("ix_goal_milestone_deps_goal", "goal_id", "user_id"),
+    )
+
+
+class GoalProposal(Base):
+    """Persistent, owner-scoped AI goal decomposition proposal requiring explicit approval."""
+
+    __tablename__ = "goal_proposals"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    goal_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    goal_version_at_creation: Mapped[int] = mapped_column(Integer, nullable=False)
+    proposal_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="DRAFTED")
+    model_provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    correlation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    proposal_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    validation_summary_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    missing_information_json: Mapped[list[str]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["goal_id", "user_id"],
+            ["goals.id", "goals.user_id"],
+            ondelete="CASCADE",
+            name="fk_goal_proposals_goal_user",
+        ),
+        CheckConstraint(
+            "status IN ('DRAFTED', 'VALIDATING', 'READY_FOR_REVIEW', 'APPROVED', "
+            "'REJECTED', 'EXPIRED', 'APPLIED', 'FAILED')",
+            name="goal_proposal_status",
+        ),
+        CheckConstraint("proposal_version >= 1", name="goal_proposal_version_positive"),
+        CheckConstraint(
+            "goal_version_at_creation >= 1",
+            name="goal_proposal_goal_version_positive",
+        ),
+        Index("ix_goal_proposals_user_goal_status", "user_id", "goal_id", "status"),
+        Index("ix_goal_proposals_goal_created", "goal_id", "created_at"),
     )
 
 

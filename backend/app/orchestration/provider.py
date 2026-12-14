@@ -468,6 +468,148 @@ class DeterministicMockProvider:
                 }
             )
 
+        if request.agent_role == "goal_intelligence":
+            if scenario == "goal_cycle":
+                return json.dumps(
+                    {
+                        "outcome_summary": "Cyclic milestone proposal for validation testing.",
+                        "milestones": [
+                            {
+                                "proposal_milestone_id": "m1",
+                                "title": "Milestone 1",
+                                "description": "Depends on m2.",
+                                "position": 0,
+                                "weight": 1.0,
+                                "success_criteria": [
+                                    {
+                                        "criterion_id": "c1",
+                                        "criterion_type": "boolean",
+                                        "description": "Task 1 done",
+                                    }
+                                ],
+                                "depends_on": ["m2"],
+                            },
+                            {
+                                "proposal_milestone_id": "m2",
+                                "title": "Milestone 2",
+                                "description": "Depends on m1.",
+                                "position": 1,
+                                "weight": 1.0,
+                                "success_criteria": [
+                                    {
+                                        "criterion_id": "c2",
+                                        "criterion_type": "boolean",
+                                        "description": "Task 2 done",
+                                    }
+                                ],
+                                "depends_on": ["m1"],
+                            },
+                        ],
+                        "missing_information": [],
+                        "risks_and_blockers": [],
+                    }
+                )
+            if scenario == "goal_forged_provenance":
+                return json.dumps(
+                    {
+                        "outcome_summary": "Forged provenance proposal.",
+                        "milestones": [
+                            {
+                                "proposal_milestone_id": "m1",
+                                "title": "Milestone with forged provenance",
+                                "description": "Claims user_stated provenance.",
+                                "position": 0,
+                                "weight": 1.0,
+                                "provenance_type": "user_stated",
+                                "confidence": 0.99,
+                                "success_criteria": [
+                                    {
+                                        "criterion_id": "c1",
+                                        "criterion_type": "evidence",
+                                        "description": "Provide verified output",
+                                        "required_evidence": "Verification log",
+                                    }
+                                ],
+                                "depends_on": [],
+                            }
+                        ],
+                        "missing_information": [],
+                        "risks_and_blockers": [],
+                    }
+                )
+            return json.dumps(
+                {
+                    "outcome_summary": (
+                        "Structured 3-milestone decomposition with measurable criteria and DAG."
+                    ),
+                    "milestones": [
+                        {
+                            "proposal_milestone_id": "m_foundations",
+                            "title": "Establish Core Foundations",
+                            "description": "Complete foundational study and baseline setup.",
+                            "position": 0,
+                            "weight": 1.0,
+                            "estimated_effort_hours": 10.0,
+                            "provenance_type": "ai_inferred",
+                            "confidence": 0.85,
+                            "success_criteria": [
+                                {
+                                    "criterion_id": "c_found_1",
+                                    "criterion_type": "count",
+                                    "description": "Complete baseline practice exercises",
+                                    "metric_name": "exercises_completed",
+                                    "target_value": 10,
+                                    "unit": "exercises",
+                                }
+                            ],
+                            "evidence_requirements": ["Summary notes and exercise log"],
+                            "depends_on": [],
+                        },
+                        {
+                            "proposal_milestone_id": "m_build",
+                            "title": "Build Practical Deliverable",
+                            "description": "Implement and test a working deliverable.",
+                            "position": 1,
+                            "weight": 2.0,
+                            "estimated_effort_hours": 20.0,
+                            "provenance_type": "ai_inferred",
+                            "confidence": 0.82,
+                            "success_criteria": [
+                                {
+                                    "criterion_id": "c_build_1",
+                                    "criterion_type": "evidence",
+                                    "description": "Deliverable implemented and tests pass",
+                                    "required_evidence": "Repository link and test report",
+                                }
+                            ],
+                            "evidence_requirements": ["Test report and documentation"],
+                            "depends_on": ["m_foundations"],
+                        },
+                        {
+                            "proposal_milestone_id": "m_review",
+                            "title": "Review and Validate Readiness",
+                            "description": "Conduct final review against goal criteria.",
+                            "position": 2,
+                            "weight": 1.0,
+                            "estimated_effort_hours": 5.0,
+                            "provenance_type": "ai_inferred",
+                            "confidence": 0.8,
+                            "success_criteria": [
+                                {
+                                    "criterion_id": "c_rev_1",
+                                    "criterion_type": "boolean",
+                                    "description": "Final readiness checklist verified",
+                                }
+                            ],
+                            "evidence_requirements": ["Final review checklist"],
+                            "depends_on": ["m_build"],
+                        },
+                    ],
+                    "missing_information": ["Target weekly hours not specified by user."],
+                    "risks_and_blockers": ["Scope creep if deliverable is unbounded."],
+                }
+            )
+
         raise NonRetryableProviderError(f"Unsupported agent role: {request.agent_role}")
 
     def generate_structured[T: BaseModel](

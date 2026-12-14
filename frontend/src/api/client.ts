@@ -7,6 +7,10 @@ import type {
   ContextScope,
   DashboardSummary,
   Goal,
+  GoalHealth,
+  GoalMilestoneDetail,
+  GoalProgress,
+  GoalProposal,
   GoalStatus,
   IdentityProfileOverview,
   MemoryCategory,
@@ -17,6 +21,8 @@ import type {
   MemorySearchResponse,
   MemoryStatus,
   MemorySummaryCounts,
+  MilestoneDependencyGraph,
+  MilestoneStatus,
   PaginatedResponse,
   PersonalContextSnapshot,
   Plan,
@@ -455,4 +461,64 @@ export const api = {
       signal ? { signal } : undefined,
     );
   },
+
+  generateGoalProposal: (goalId: string, additionalContext = "") =>
+    request<GoalProposal>(`/api/v1/goals/${goalId}/proposals`, {
+      method: "POST",
+      body: JSON.stringify({ additional_context: additionalContext }),
+    }),
+
+  listGoalProposals: (goalId: string) =>
+    request<GoalProposal[]>(`/api/v1/goals/${goalId}/proposals`),
+
+  approveGoalProposal: (goalId: string, proposalId: string, expectedProposalVersion: number) =>
+    request<GoalProposal>(`/api/v1/goals/${goalId}/proposals/${proposalId}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ expected_proposal_version: expectedProposalVersion }),
+    }),
+
+  rejectGoalProposal: (
+    goalId: string,
+    proposalId: string,
+    expectedProposalVersion: number,
+    reason?: string,
+  ) =>
+    request<GoalProposal>(`/api/v1/goals/${goalId}/proposals/${proposalId}/reject`, {
+      method: "POST",
+      body: JSON.stringify({
+        expected_proposal_version: expectedProposalVersion,
+        reason: reason ?? null,
+      }),
+    }),
+
+  getGoalProgress: (goalId: string) =>
+    request<GoalProgress>(`/api/v1/goals/${goalId}/progress`),
+
+  getGoalHealth: (goalId: string) =>
+    request<GoalHealth>(`/api/v1/goals/${goalId}/health`),
+
+  getMilestoneDependencies: (goalId: string) =>
+    request<MilestoneDependencyGraph>(`/api/v1/goals/${goalId}/milestones/dependencies`),
+
+  submitMilestoneEvidence: (
+    goalId: string,
+    milestoneId: string,
+    payload: { summary: string; reference?: string; mark_ready_for_review?: boolean },
+  ) =>
+    request<GoalMilestoneDetail>(
+      `/api/v1/goals/${goalId}/milestones/${milestoneId}/evidence`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  updateMilestoneStatus: (goalId: string, milestoneId: string, status: MilestoneStatus) =>
+    request<GoalMilestoneDetail>(
+      `/api/v1/goals/${goalId}/milestones/${milestoneId}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      },
+    ),
 };

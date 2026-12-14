@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, api } from "../api/client";
-import type { Goal, GoalStatus, Priority } from "../api/types";
+import type {
+  Goal,
+  GoalHealth,
+  GoalProgress,
+  GoalProposal,
+  GoalStatus,
+  MilestoneDependencyGraph,
+  MilestoneStatus,
+  Priority,
+} from "../api/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
 export function GoalsPage() {
@@ -23,6 +32,114 @@ export function GoalsPage() {
 
   const [deleteTarget, setDeleteTarget] = useState<Goal | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Phase 6B Goal Intelligence state
+  const [selectedGoal, setSelectedGoal] = useState<Goal | null>(null);
+  const [intelLoading, setIntelLoading] = useState(false);
+  const [intelError, setIntelError] = useState<string | null>(null);
+  const [goalProgress, setGoalProgress] = useState<GoalProgress | null>(null);
+  const [goalHealth, setGoalHealth] = useState<GoalHealth | null>(null);
+  const [depGraph, setDepGraph] = useState<MilestoneDependencyGraph | null>(null);
+  const [proposals, setProposals] = useState<GoalProposal[]>([]);
+  const [generatingProposal, setGeneratingProposal] = useState(false);
+  const [actingProposalId, setActingProposalId] = useState<string | null>(null);
+  const [evidenceSummary, setEvidenceSummary] = useState<Record<string, string>>({});
+
+  const loadIntelligence = useCallback(async (goal: Goal) => {
+    setSelectedGoal(goal);
+    setIntelLoading(true);
+    setIntelError(null);
+    try {
+      const [prog, hlth, graph, props] = await Promise.all([
+        api.getGoalProgress(goal.id),
+        api.getGoalHealth(goal.id),
+        api.getMilestoneDependencies(goal.id),
+        api.listGoalProposals(goal.id),
+      ]);
+      setGoalProgress(prog);
+      setGoalHealth(hlth);
+      setDepGraph(graph);
+      setProposals(props);
+    } catch (err) {
+      setIntelError(err instanceof ApiError ? err.message : "Failed to load goal intelligence.");
+    } finally {
+      setIntelLoading(false);
+    }
+  }, []);
+
+  async function handleGenerateProposal() {
+    if (!selectedGoal) return;
+    setGeneratingProposal(true);
+    setIntelError(null);
+    try {
+      await api.generateGoalProposal(selectedGoal.id);
+      await loadIntelligence(selectedGoal);
+    } catch (err) {
+      setIntelError(
+        err instanceof ApiError ? err.message : "Failed to generate decomposition proposal.",
+      );
+    } finally {
+      setGeneratingProposal(false);
+    }
+  }
+
+  async function handleApproveProposal(prop: GoalProposal) {
+    if (!selectedGoal) return;
+    setActingProposalId(prop.id);
+    setIntelError(null);
+    try {
+      await api.approveGoalProposal(selectedGoal.id, prop.id, prop.proposal_version);
+      await loadGoals();
+      await loadIntelligence(selectedGoal);
+    } catch (err) {
+      setIntelError(err instanceof ApiError ? err.message : "Failed to approve proposal.");
+    } finally {
+      setActingProposalId(null);
+    }
+  }
+
+  async function handleRejectProposal(prop: GoalProposal) {
+    if (!selectedGoal) return;
+    setActingProposalId(prop.id);
+    setIntelError(null);
+    try {
+      await api.rejectGoalProposal(selectedGoal.id, prop.id, prop.proposal_version);
+      await loadIntelligence(selectedGoal);
+    } catch (err) {
+      setIntelError(err instanceof ApiError ? err.message : "Failed to reject proposal.");
+    } finally {
+      setActingProposalId(null);
+    }
+  }
+
+  async function handleSubmitEvidence(milestoneId: string) {
+    if (!selectedGoal) return;
+    const text = (evidenceSummary[milestoneId] ?? "").trim();
+    if (!text) return;
+    setIntelError(null);
+    try {
+      await api.submitMilestoneEvidence(selectedGoal.id, milestoneId, {
+        summary: text,
+        mark_ready_for_review: true,
+      });
+      setEvidenceSummary((prev) => ({ ...prev, [milestoneId]: "" }));
+      await loadIntelligence(selectedGoal);
+    } catch (err) {
+      setIntelError(err instanceof ApiError ? err.message : "Failed to submit evidence.");
+    }
+  }
+
+  async function handleMilestoneStatus(milestoneId: string, nextStatus: MilestoneStatus) {
+    if (!selectedGoal) return;
+    setIntelError(null);
+    try {
+      await api.updateMilestoneStatus(selectedGoal.id, milestoneId, nextStatus);
+      await loadGoals();
+      await loadIntelligence(selectedGoal);
+    } catch (err) {
+      setIntelError(err instanceof ApiError ? err.message : "Failed to update milestone status.");
+    }
+  }
 
   const loadGoals = useCallback(async () => {
     setLoading(true);
@@ -265,7 +382,14 @@ export function GoalsPage() {
                       <span className="badge badge-success">{goal.progress}%</span>
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: "0.4rem" }}>
+                  <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void loadIntelligence(goal)}
+                    >
+                      Intelligence
+                    </button>
                     <button type="button" className="btn btn-sm" onClick={() => startEdit(goal)}>
                       Edit
                     </button>
@@ -292,6 +416,209 @@ export function GoalsPage() {
         onConfirm={() => void confirmDelete()}
         onCancel={() => setDeleteTarget(null)}
       />
+
+      {selectedGoal && (
+        <section className="card" style={{ marginTop: "1.25rem" }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: "0.75rem",
+            }}
+          >
+            <div>
+              <h2 style={{ margin: 0 }}>Goal Intelligence: {selectedGoal.title}</h2>
+              <p className="muted" style={{ margin: "0.2rem 0 0" }}>
+                Deterministic progress &amp; health from persisted milestones. AI proposals remain
+                unapplied until explicitly approved.
+              </p>
+            </div>
+            <div style={{ display: "flex", gap: "0.5rem" }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={generatingProposal || intelLoading}
+                onClick={() => void handleGenerateProposal()}
+              >
+                {generatingProposal ? "Generating..." : "Generate Decomposition Proposal"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setSelectedGoal(null)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          {intelLoading && <p className="muted">Loading goal intelligence...</p>}
+          {intelError && <div className="alert-error" style={{ marginTop: "0.75rem" }}>{intelError}</div>}
+
+          {!intelLoading && goalProgress && goalHealth && (
+            <div className="stack" style={{ marginTop: "1rem" }}>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+                  gap: "1rem",
+                }}
+              >
+                <div className="card">
+                  <h3 style={{ marginTop: 0 }}>Deterministic Progress</h3>
+                  <p style={{ margin: "0.25rem 0" }}>
+                    <strong>Status:</strong> {goalProgress.progress_state} ·{" "}
+                    <strong>Completion:</strong>{" "}
+                    {goalProgress.measurable && goalProgress.completion_percentage !== null
+                      ? `${goalProgress.completion_percentage}%`
+                      : "Not yet measurable"}
+                  </p>
+                  <p className="muted" style={{ fontSize: "0.85rem" }}>
+                    {goalProgress.formula_note}
+                  </p>
+                </div>
+                <div className="card">
+                  <h3 style={{ marginTop: 0 }}>Goal Health: {goalHealth.health_state}</h3>
+                  <p style={{ margin: "0.25rem 0" }}>{goalHealth.explanation}</p>
+                  {goalHealth.underlying_facts.length > 0 && (
+                    <ul style={{ margin: "0.25rem 0 0", paddingLeft: "1.1rem" }}>
+                      {goalHealth.underlying_facts.map((fact, idx) => (
+                        <li key={idx} className="muted" style={{ fontSize: "0.85rem" }}>
+                          {fact}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <h3>Persisted Milestones ({depGraph?.milestones.length ?? 0})</h3>
+                {!depGraph || depGraph.milestones.length === 0 ? (
+                  <p className="muted">No persisted milestones yet.</p>
+                ) : (
+                  <div className="list-stack">
+                    {depGraph.milestones.map((ms) => (
+                      <div key={ms.id} className="list-row" style={{ flexDirection: "column", alignItems: "stretch" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", flexWrap: "wrap" }}>
+                          <div>
+                            <strong>{ms.title}</strong>{" "}
+                            <span className="badge">{ms.status}</span>{" "}
+                            <span className="badge">{ms.evidence_status}</span>{" "}
+                            <span className="badge">{ms.provenance_type}</span>
+                          </div>
+                          <div style={{ display: "flex", gap: "0.4rem" }}>
+                            {ms.status !== "completed" && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                onClick={() => void handleMilestoneStatus(ms.id, "completed")}
+                              >
+                                Complete
+                              </button>
+                            )}
+                            {ms.status === "pending" && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => void handleMilestoneStatus(ms.id, "in_progress")}
+                              >
+                                Start
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {ms.depends_on_milestone_ids.length > 0 && (
+                          <div className="muted" style={{ fontSize: "0.8rem", marginTop: "0.25rem" }}>
+                            Prerequisites: {ms.depends_on_milestone_ids.length} milestone(s)
+                          </div>
+                        )}
+                        <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem" }}>
+                          <input
+                            type="text"
+                            placeholder="Submit milestone evidence summary..."
+                            value={evidenceSummary[ms.id] ?? ""}
+                            onChange={(e) =>
+                              setEvidenceSummary((prev) => ({ ...prev, [ms.id]: e.target.value }))
+                            }
+                            style={{ flex: 1 }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void handleSubmitEvidence(ms.id)}
+                          >
+                            Submit Evidence
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <h3>AI Decomposition Proposals ({proposals.length})</h3>
+                {proposals.length === 0 ? (
+                  <p className="muted">No proposals generated yet.</p>
+                ) : (
+                  <div className="list-stack">
+                    {proposals.map((prop) => (
+                      <div key={prop.id} className="list-row" style={{ flexDirection: "column", alignItems: "stretch" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
+                          <div>
+                            <span className="badge">AI-Proposed</span>{" "}
+                            <span className="badge">{prop.status}</span>{" "}
+                            {prop.is_stale && <span className="badge badge-danger">Stale</span>}
+                            <span className="muted" style={{ marginLeft: "0.5rem", fontSize: "0.85rem" }}>
+                              {prop.model_provider}/{prop.model_name} (v{prop.proposal_version})
+                            </span>
+                          </div>
+                          {prop.status === "READY_FOR_REVIEW" && (
+                            <div style={{ display: "flex", gap: "0.4rem" }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={actingProposalId === prop.id || prop.is_stale}
+                                onClick={() => void handleApproveProposal(prop)}
+                              >
+                                Approve &amp; Apply
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                disabled={actingProposalId === prop.id}
+                                onClick={() => void handleRejectProposal(prop)}
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        {prop.proposal_json.outcome_summary && (
+                          <p style={{ margin: "0.4rem 0 0" }}>{prop.proposal_json.outcome_summary}</p>
+                        )}
+                        {prop.missing_information_json.length > 0 && (
+                          <p className="muted" style={{ margin: "0.25rem 0 0", fontSize: "0.85rem" }}>
+                            Missing info: {prop.missing_information_json.join(" · ")}
+                          </p>
+                        )}
+                        {prop.failure_reason && (
+                          <p className="alert-error" style={{ margin: "0.4rem 0 0" }}>
+                            {prop.failure_reason}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

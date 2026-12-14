@@ -49,3 +49,7 @@
 **Decision:** Assemble the 4-layer Hybrid Personal Context (`Unified Identity`, `Domain Context`, `Shared Operational Context`, `Context Coordinator`) directly over existing Phase 1–5 tables (`IdentityProfile`, `Goal`, `GoalMilestone`, `Project`, `ProjectContext`, `ProjectDecision`, `Task`, `MemoryItem`, `MemoryRelationship`) via deterministic domain mapping (`Goal.category` + foreign-key associations), without creating new domain tables or a second memory retrieval engine.
 **Reason:** Avoids schema duplication and parallel CRUD systems while keeping Phase 6A strictly read-only, owner-scoped, and bounded.
 **Revisit when:** Phase 6B+ introduces domain-specific persistent configuration that cannot be represented on `Goal.category` or `IdentityProfile`.
+
+## ADR-012 — Persistent Goal Intelligence Proposals & Same-Goal Composite Milestone Dependencies (Phase 6B)
+**Decision:** Persist AI-generated goal decompositions in `goal_proposals` (bound to `goal_version_at_creation`, `proposal_version`, and `expires_at`) and represent milestone prerequisites in `goal_milestone_dependencies` with composite `(milestone_id, goal_id, user_id)` foreign keys, rather than letting Gemini mutate `GoalMilestone` directly or storing untyped dependency IDs in JSON.
+**Reason:** Guarantees database-level same-owner/same-goal referential integrity, deterministic Kahn DAG cycle rejection, stale-proposal detection, and `SELECT ... FOR UPDATE` protection against duplicate concurrent proposal application.

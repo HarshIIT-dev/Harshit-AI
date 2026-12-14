@@ -46,5 +46,6 @@ class GoalResponse(BaseModel):
     priority: Priority
     target_date: date | None
     progress: int
+    version: int = 1
     created_at: datetime
     updated_at: datetime

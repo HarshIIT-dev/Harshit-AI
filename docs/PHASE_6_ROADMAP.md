@@ -1,6 +1,6 @@
 # PAIOS Phase 6 — Personal Intelligence Roadmap
 
-**Status:** Phase 6A Implemented & Verified (awaiting human review before Phase 6B)
+**Status:** Phase 6A Accepted; Phase 6B Implemented & Verified (awaiting human review before Phase 6C)
 
 ---
 
@@ -11,6 +11,6 @@
 - **Database Decision:** Reuses existing Phase 1–5 models (`IdentityProfile`, `Goal`, `GoalMilestone`, `Project`, `ProjectContext`, `ProjectDecision`, `Task`, `MemoryItem`, `MemoryRelationship`) with zero new tables or migrations.
 - **Explicit Exclusions:** No goal decomposition, autonomous planning, background monitoring, external integrations, or write endpoints.
 
-### Phase 6B — Domain Intelligence & Advisory Planning *(Not Started)*
+### Phase 6B — Goal Intelligence Engine *(Complete — Verified on SQLite, PG 16 & Vitest)*
 - **Dependencies:** Human review and acceptance of Phase 6A.
-- **Scope:** Bounded advisory goal decomposition, milestone drafting, and domain-specific analysis proposals governed by existing workflow state machine, policy engine, and human approvals.
+- **Scope:** Migration `0009_phase6b_goal_intelligence`, bounded AI goal decomposition proposals (`goal_proposals`), typed measurable success criteria, normalized milestone DAG dependencies (`goal_milestone_dependencies`), deterministic progress/health calculation, explicit owner approval/application, and `GoalsPage.tsx` integration.
