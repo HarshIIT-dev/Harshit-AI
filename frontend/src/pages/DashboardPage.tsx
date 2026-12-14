@@ -212,7 +212,21 @@ export function DashboardPage({ user, onNavigate }: DashboardPageProps) {
                     <div style={{ fontWeight: 600 }}>{goal.title}</div>
                     <div className="muted">{goal.category}</div>
                   </div>
-                  <span className="badge badge-success">{goal.progress}%</span>
+                  <span
+                    className={
+                      goal.measurable &&
+                      goal.completion_percentage !== null &&
+                      goal.completion_percentage !== undefined
+                        ? "badge badge-success"
+                        : "badge"
+                    }
+                  >
+                    {goal.measurable &&
+                    goal.completion_percentage !== null &&
+                    goal.completion_percentage !== undefined
+                      ? `${goal.completion_percentage}%`
+                      : "Not yet measurable"}
+                  </span>
                 </div>
               ))}
             </div>

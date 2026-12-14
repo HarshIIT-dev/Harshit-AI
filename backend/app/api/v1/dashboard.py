@@ -11,9 +11,9 @@ from app.core.security import get_current_user
 from app.db.models import AuditEvent, Goal, Project, Task, User
 from app.db.session import get_db
 from app.schemas.dashboard import AuditEventResponse, DashboardSummaryResponse
-from app.schemas.goals import GoalResponse
 from app.schemas.projects import ProjectResponse
 from app.schemas.tasks import TaskResponse
+from app.services.goal_progress import build_goal_response
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
@@ -134,7 +134,7 @@ def get_dashboard_summary(
         pending_tasks_count=pending_tasks_count,
         completed_tasks_count=completed_tasks_count,
         overdue_tasks_count=overdue_tasks_count,
-        active_goals=[GoalResponse.model_validate(g) for g in active_goals],
+        active_goals=[build_goal_response(db, user_id=user.id, goal=g) for g in active_goals],
         active_projects=[ProjectResponse.model_validate(p) for p in active_projects],
         todays_tasks=[TaskResponse.model_validate(t) for t in todays_tasks],
         overdue_tasks=[TaskResponse.model_validate(t) for t in overdue_tasks],

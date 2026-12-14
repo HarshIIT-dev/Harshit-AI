@@ -39,6 +39,7 @@ from app.schemas.personal_context import (
     ProvenanceMetadata,
     UnifiedIdentityContext,
 )
+from app.services.goal_progress import compute_goal_progress
 from app.services.memory import MemoryNotFoundError, get_active_identity_profile
 from app.services.memory_retrieval import retrieve_relevant_memories
 
@@ -702,30 +703,39 @@ def build_personal_context(
                 )
 
     # 6. Serialize typed domain summaries, operational entities, and missing info honestly
-    goal_dtos = [
-        ContextGoalItem(
-            id=g.id,
-            title=g.title,
-            description=g.description,
-            category=g.category,
-            domain=goal_domain_map[g.id],
-            status=g.status,
-            priority=g.priority,
-            progress=g.progress,
-            target_date=g.target_date,
-            provenance=ProvenanceMetadata(
-                source_entity_type="goal",
-                source_id=str(g.id),
-                provenance_type="user_stated",
-                source_trust="high",
-                confirmation_state="confirmed",
-                confidence=None,
-                updated_at=g.updated_at,
-                eligibility_reason="ACTIVE_OR_PAUSED_GOAL",
-            ),
+    goal_dtos = []
+    for g in selected_goals:
+        calc = compute_goal_progress(db, user_id=user.id, goal=g)
+        goal_dtos.append(
+            ContextGoalItem(
+                id=g.id,
+                title=g.title,
+                description=g.description,
+                category=g.category,
+                domain=goal_domain_map[g.id],
+                status=g.status,
+                priority=g.priority,
+                progress=(
+                    int(round(calc.completion_percentage))
+                    if calc.measurable and calc.completion_percentage is not None
+                    else 0
+                ),
+                measurable=calc.measurable,
+                progress_state=calc.progress_state,
+                completion_percentage=calc.completion_percentage,
+                target_date=g.target_date,
+                provenance=ProvenanceMetadata(
+                    source_entity_type="goal",
+                    source_id=str(g.id),
+                    provenance_type="user_stated",
+                    source_trust="high",
+                    confirmation_state="confirmed",
+                    confidence=None,
+                    updated_at=g.updated_at,
+                    eligibility_reason="ACTIVE_OR_PAUSED_GOAL",
+                ),
+            )
         )
-        for g in selected_goals
-    ]
 
     milestone_dtos = [
         ContextMilestoneItem(

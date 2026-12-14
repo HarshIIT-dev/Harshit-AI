@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from app.core.security import hash_password
@@ -358,4 +358,227 @@ def test_goal_intelligence_lifecycle_progress_health_and_security(
             f"/api/v1/goals/{other_goal_id}/proposals", headers=headers, json={}
         ).status_code
         == 404
+    )
+
+
+def test_phase6b1_audit_remediation_unit_regressions(
+    auth_client: tuple[TestClient, str],
+) -> None:
+    """Verify 6B-L01, 6B-L02, 6B-L03, and 6B-L05 rules at the API and service layers."""
+    c, csrf = auth_client
+    headers = {"X-CSRF-Token": csrf}
+
+    # 6B-L05: Manual progress on POST / PATCH cannot inject or overwrite calculated progress
+    created = c.post(
+        "/api/v1/goals",
+        json={"title": "Auth Progress Goal", "category": "career", "progress": 85},
+        headers=headers,
+    )
+    assert created.status_code == 201
+    g = created.json()
+    goal_id = g["id"]
+    assert g["progress"] == 0
+    assert g["measurable"] is False
+    assert g["progress_state"] == "not_yet_measurable"
+    assert g["completion_percentage"] is None
+
+    patched_manual = c.patch(
+        f"/api/v1/goals/{goal_id}",
+        json={"progress": 99},
+        headers=headers,
+    )
+    assert patched_manual.status_code == 200
+    assert patched_manual.json()["progress"] == 0
+    assert patched_manual.json()["measurable"] is False
+    # Sending only ignored 'progress' does not bump goal.version
+    assert patched_manual.json()["version"] == 1
+
+    # Generate & approve proposal -> goal becomes measurable
+    prop = c.post(f"/api/v1/goals/{goal_id}/proposals", headers=headers, json={}).json()
+    app_res = c.post(
+        f"/api/v1/goals/{goal_id}/proposals/{prop['id']}/approve",
+        headers=headers,
+        json={"expected_proposal_version": 1},
+    )
+    assert app_res.status_code == 200
+
+    graph = c.get(f"/api/v1/goals/{goal_id}/milestones/dependencies").json()
+    ms_list = graph["milestones"]
+    m1_id = ms_list[0]["id"]
+    m2_id = ms_list[1]["id"]
+    m3_id = ms_list[2]["id"]
+
+    # 6B-L03: Evidence allowed on pending, in_progress, blocked; appended without auto-complete
+    ev1 = c.post(
+        f"/api/v1/goals/{goal_id}/milestones/{m1_id}/evidence",
+        headers=headers,
+        json={"summary": "Initial draft", "mark_ready_for_review": False},
+    )
+    assert ev1.status_code == 200
+    assert len(ev1.json()["evidence_json"]) == 1
+    assert ev1.json()["status"] == "pending"
+
+    assert (
+        c.patch(
+            f"/api/v1/goals/{goal_id}/milestones/{m1_id}/status",
+            headers=headers,
+            json={"status": "in_progress"},
+        ).status_code
+        == 200
+    )
+    ev2 = c.post(
+        f"/api/v1/goals/{goal_id}/milestones/{m1_id}/evidence",
+        headers=headers,
+        json={"summary": "Final benchmark", "mark_ready_for_review": True},
+    )
+    assert ev2.status_code == 200
+    assert len(ev2.json()["evidence_json"]) == 2
+    assert ev2.json()["status"] == "in_progress"
+
+    # Blocked milestone also accepts evidence without auto-completing
+    assert (
+        c.patch(
+            f"/api/v1/goals/{goal_id}/milestones/{m2_id}/status",
+            headers=headers,
+            json={"status": "blocked"},
+        ).status_code
+        == 200
+    )
+    ev_blk = c.post(
+        f"/api/v1/goals/{goal_id}/milestones/{m2_id}/evidence",
+        headers=headers,
+        json={"summary": "Blocker diagnostic log", "mark_ready_for_review": False},
+    )
+    assert ev_blk.status_code == 200
+    assert ev_blk.json()["status"] == "blocked"
+
+    # Complete m1 -> evidence on completed milestone must be rejected (409)
+    assert (
+        c.patch(
+            f"/api/v1/goals/{goal_id}/milestones/{m1_id}/status",
+            headers=headers,
+            json={"status": "completed"},
+        ).status_code
+        == 200
+    )
+    ev_done = c.post(
+        f"/api/v1/goals/{goal_id}/milestones/{m1_id}/evidence",
+        headers=headers,
+        json={"summary": "Post-completion tamper"},
+    )
+    assert ev_done.status_code == 409
+
+    # Skip m3 -> evidence on skipped milestone must be rejected (409)
+    assert (
+        c.patch(
+            f"/api/v1/goals/{goal_id}/milestones/{m3_id}/status",
+            headers=headers,
+            json={"status": "skipped"},
+        ).status_code
+        == 200
+    )
+    ev_skip = c.post(
+        f"/api/v1/goals/{goal_id}/milestones/{m3_id}/evidence",
+        headers=headers,
+        json={"summary": "Skipped milestone evidence"},
+    )
+    assert ev_skip.status_code == 409
+
+    # 6B-L05: Calculated progress is reflected across /goals, /dashboard, and /personal-context
+    goal_after = c.get(f"/api/v1/goals/{goal_id}").json()
+    assert goal_after["measurable"] is True
+    assert goal_after["completion_percentage"] == 33.33
+    assert goal_after["progress"] == 33
+
+    # Manual PATCH progress=10 cannot overwrite calculated 33.33%
+    patch_override = c.patch(f"/api/v1/goals/{goal_id}", headers=headers, json={"progress": 10})
+    assert patch_override.status_code == 200
+    assert patch_override.json()["completion_percentage"] == 33.33
+    assert patch_override.json()["progress"] == 33
+
+    dash = c.get("/api/v1/dashboard/summary").json()
+    dash_goal = next(item for item in dash["active_goals"] if item["id"] == goal_id)
+    assert dash_goal["completion_percentage"] == 33.33
+
+    ctx = c.get("/api/v1/personal-context?scope=career").json()
+    ctx_goal = next(item for item in ctx["active_goals"] if item["id"] == goal_id)
+    assert ctx_goal["completion_percentage"] == 33.33
+
+    # 6B-L02: Stale expected_goal_version on milestone status update -> 409
+    stale_ms = c.patch(
+        f"/api/v1/goals/{goal_id}/milestones/{m2_id}/status",
+        headers=headers,
+        json={"status": "in_progress", "expected_goal_version": 999},
+    )
+    assert stale_ms.status_code == 409
+
+    # 6B-L01 & 6B-L02: Proposal expiry persistence + repeated rejection + archived goal
+    prop2 = c.post(f"/api/v1/goals/{goal_id}/proposals", headers=headers, json={}).json()
+    rej1 = c.post(
+        f"/api/v1/goals/{goal_id}/proposals/{prop2['id']}/reject",
+        headers=headers,
+        json={"expected_proposal_version": 1, "reason": "Not needed"},
+    )
+    assert rej1.status_code == 200
+    assert rej1.json()["status"] == "REJECTED"
+    # Repeated rejection returns 409
+    rej2 = c.post(
+        f"/api/v1/goals/{goal_id}/proposals/{prop2['id']}/reject",
+        headers=headers,
+        json={"expected_proposal_version": 2},
+    )
+    assert rej2.status_code == 409
+
+    # Expiry persistence test via DB timestamp backdate
+    prop3 = c.post(f"/api/v1/goals/{goal_id}/proposals", headers=headers, json={}).json()
+    engine = c.app.state.db_engine  # type: ignore[union-attr]
+    sf = create_session_factory(engine)
+    with sf() as db:
+        p3_row = db.scalar(select(GoalProposal).where(GoalProposal.id == uuid.UUID(prop3["id"])))
+        assert p3_row is not None
+        p3_row.expires_at = datetime.now(UTC) - timedelta(hours=1)
+        db.commit()
+
+    exp_res = c.post(
+        f"/api/v1/goals/{goal_id}/proposals/{prop3['id']}/approve",
+        headers=headers,
+        json={"expected_proposal_version": 1},
+    )
+    assert exp_res.status_code == 409
+    assert "expired" in exp_res.json()["detail"].lower()
+
+    with sf() as db:
+        p3_after = db.scalar(select(GoalProposal).where(GoalProposal.id == uuid.UUID(prop3["id"])))
+        assert p3_after is not None
+        assert p3_after.status == "EXPIRED"
+
+    # Repeated approval after expiry returns consistent 409 expired message
+    exp_res2 = c.post(
+        f"/api/v1/goals/{goal_id}/proposals/{prop3['id']}/approve",
+        headers=headers,
+        json={"expected_proposal_version": 1},
+    )
+    assert exp_res2.status_code == 409
+    assert "expired" in exp_res2.json()["detail"].lower()
+
+    # Archive goal -> milestone status & evidence updates blocked (409)
+    arch_res = c.patch(
+        f"/api/v1/goals/{goal_id}", headers=headers, json={"status": "archived"}
+    )
+    assert arch_res.status_code == 200
+    assert (
+        c.patch(
+            f"/api/v1/goals/{goal_id}/milestones/{m2_id}/status",
+            headers=headers,
+            json={"status": "in_progress"},
+        ).status_code
+        == 409
+    )
+    assert (
+        c.post(
+            f"/api/v1/goals/{goal_id}/milestones/{m2_id}/evidence",
+            headers=headers,
+            json={"summary": "Archived goal evidence"},
+        ).status_code
+        == 409
     )

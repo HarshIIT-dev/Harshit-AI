@@ -19,6 +19,7 @@ from app.schemas.goal_intelligence import (
     MilestoneDependencyEdge,
     MilestoneDependencyGraphResponse,
 )
+from app.schemas.goals import GoalResponse
 
 
 class DependencyValidationError(ValueError):
@@ -399,4 +400,38 @@ def compute_goal_health(
             f"Evidence completeness: {progress.evidence_completeness}"
         ],
         affected_milestone_ids=[],
+    )
+
+
+def build_goal_response(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    goal: Goal,
+) -> GoalResponse:
+    """Serialize a Goal using deterministic milestone progress as the single source of truth."""
+    calc = compute_goal_progress(db, user_id=user_id, goal=goal)
+    legacy_progress = (
+        int(round(calc.completion_percentage))
+        if calc.measurable and calc.completion_percentage is not None
+        else 0
+    )
+    return GoalResponse(
+        id=goal.id,
+        user_id=goal.user_id,
+        title=goal.title,
+        description=goal.description,
+        category=goal.category,
+        status=goal.status,  # type: ignore[arg-type]
+        priority=goal.priority,  # type: ignore[arg-type]
+        target_date=goal.target_date,
+        progress=legacy_progress,
+        measurable=calc.measurable,
+        progress_state=calc.progress_state,
+        completion_percentage=calc.completion_percentage,
+        evidence_completeness=calc.evidence_completeness,
+        dependency_readiness=calc.dependency_readiness,
+        version=goal.version,
+        created_at=goal.created_at,
+        updated_at=goal.updated_at,
     )

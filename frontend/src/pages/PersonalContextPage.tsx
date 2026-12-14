@@ -245,7 +245,13 @@ export function PersonalContextPage() {
                 <ul style={{ margin: 0, paddingLeft: 18 }}>
                   {snapshot.active_goals.map((g) => (
                     <li key={g.id} style={{ marginBottom: 8 }}>
-                      <strong>{g.title}</strong> ({g.domain} · {g.progress}%)
+                      <strong>{g.title}</strong> ({g.domain} ·{" "}
+                      {g.measurable &&
+                      g.completion_percentage !== null &&
+                      g.completion_percentage !== undefined
+                        ? `${g.completion_percentage}%`
+                        : "not yet measurable"}
+                      )
                       <div className="muted" style={{ fontSize: "0.8rem" }}>
                         Provenance: {g.provenance.provenance_type} / {g.provenance.confirmation_state}
                       </div>

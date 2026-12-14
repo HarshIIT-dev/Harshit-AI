@@ -37,6 +37,7 @@ from app.services.goal_intelligence import (
     update_milestone_status,
 )
 from app.services.goal_progress import (
+    build_goal_response,
     compute_goal_health,
     compute_goal_progress,
     get_milestone_dependency_graph,
@@ -74,7 +75,7 @@ def list_goals(
     ).all()
 
     return PaginatedResponse[GoalResponse](
-        items=[GoalResponse.model_validate(row) for row in rows],
+        items=[build_goal_response(db, user_id=user.id, goal=row) for row in rows],
         total=total,
         limit=limit,
         offset=offset,
@@ -101,7 +102,8 @@ def create_goal(
         status=payload.status,
         priority=payload.priority,
         target_date=payload.target_date,
-        progress=payload.progress,
+        # Authoritative progress comes exclusively from milestones; new goals start at 0.
+        progress=0,
     )
     db.add(goal)
     db.flush()
@@ -114,7 +116,7 @@ def create_goal(
         entity_id=goal.id,
         metadata={"category": goal.category, "priority": goal.priority},
     )
-    return GoalResponse.model_validate(goal)
+    return build_goal_response(db, user_id=user.id, goal=goal)
 
 
 @router.get("/{goal_id}", response_model=GoalResponse, summary="Get goal by ID")
@@ -127,7 +129,7 @@ def get_goal(
     goal = db.scalar(select(Goal).where(Goal.id == goal_id, Goal.user_id == user.id))
     if goal is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Goal not found.")
-    return GoalResponse.model_validate(goal)
+    return build_goal_response(db, user_id=user.id, goal=goal)
 
 
 @router.patch("/{goal_id}", response_model=GoalResponse, summary="Update goal")
@@ -143,6 +145,8 @@ def update_goal(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Goal not found.")
 
     updates = payload.model_dump(exclude_unset=True)
+    # Manual progress updates cannot overwrite deterministic milestone-calculated progress.
+    updates.pop("progress", None)
     for field, value in updates.items():
         if isinstance(value, str):
             value = value.strip()
@@ -159,7 +163,7 @@ def update_goal(
             entity_id=goal.id,
             metadata={"updated_fields": sorted(updates.keys()), "status": goal.status},
         )
-    return GoalResponse.model_validate(goal)
+    return build_goal_response(db, user_id=user.id, goal=goal)
 
 
 @router.delete("/{goal_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Delete goal")
@@ -217,6 +221,9 @@ def generate_proposal_endpoint(
         return res
     except GoalNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except GoalProposalConflictError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.get(
@@ -234,6 +241,9 @@ def list_proposals_endpoint(
         return list_goal_proposals(db, user_id=user.id, goal_id=goal_id)
     except GoalNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except GoalProposalConflictError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.get(
@@ -252,6 +262,9 @@ def get_proposal_endpoint(
         return get_goal_proposal(db, user_id=user.id, goal_id=goal_id, proposal_id=proposal_id)
     except GoalNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except GoalProposalConflictError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.post(
@@ -412,6 +425,9 @@ def submit_milestone_evidence_endpoint(
         )
     except GoalNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except GoalProposalConflictError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.patch(
@@ -434,6 +450,7 @@ def update_milestone_status_endpoint(
             goal_id=goal_id,
             milestone_id=milestone_id,
             new_status=payload.status,
+            expected_goal_version=payload.expected_goal_version,
         )
         db.commit()
         deps = list(

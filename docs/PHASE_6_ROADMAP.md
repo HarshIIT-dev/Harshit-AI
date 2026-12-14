@@ -11,6 +11,6 @@
 - **Database Decision:** Reuses existing Phase 1–5 models (`IdentityProfile`, `Goal`, `GoalMilestone`, `Project`, `ProjectContext`, `ProjectDecision`, `Task`, `MemoryItem`, `MemoryRelationship`) with zero new tables or migrations.
 - **Explicit Exclusions:** No goal decomposition, autonomous planning, background monitoring, external integrations, or write endpoints.
 
-### Phase 6B — Goal Intelligence Engine *(Complete — Verified on SQLite, PG 16 & Vitest)*
+### Phase 6B — Goal Intelligence Engine *(Audit-Remediated in 6B.1 — Pending Human Acceptance)*
 - **Dependencies:** Human review and acceptance of Phase 6A.
-- **Scope:** Migration `0009_phase6b_goal_intelligence`, bounded AI goal decomposition proposals (`goal_proposals`), typed measurable success criteria, normalized milestone DAG dependencies (`goal_milestone_dependencies`), deterministic progress/health calculation, explicit owner approval/application, and `GoalsPage.tsx` integration.
+- **Scope:** Migrations `0009_phase6b_goal_intelligence` and `0010_phase6b1_audit_remediation`, bounded AI goal decomposition proposals (`goal_proposals`), typed measurable success criteria, normalized milestone DAG dependencies (`goal_milestone_dependencies`), parent-milestone composite FK integrity, deterministic authoritative progress/health calculation, PostgreSQL row-locked lifecycle transitions, and `GoalsPage.tsx` integration.

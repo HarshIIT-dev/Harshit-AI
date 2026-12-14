@@ -117,7 +117,8 @@ describe("GoalsPage Goal Intelligence", () => {
 
     await waitFor(() => {
       expect(screen.getByText(/Goal Health: NEEDS_INFORMATION/)).toBeInTheDocument();
-      expect(screen.getByText(/Not yet measurable/)).toBeInTheDocument();
+      expect(screen.getAllByText(/Not yet measurable/).length).toBeGreaterThanOrEqual(1);
+      expect(screen.queryByLabelText(/Progress/i)).not.toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Generate Decomposition Proposal" }));
@@ -157,6 +158,29 @@ describe("GoalsPage Goal Intelligence", () => {
 
     await waitFor(() => {
       expect(screen.getByText("Intelligence unavailable")).toBeInTheDocument();
+    });
+  });
+
+  it("renders authoritative completion_percentage for measurable goals without manual slider", async () => {
+    vi.spyOn(api, "listGoals").mockResolvedValue({
+      items: [
+        {
+          ...SAMPLE_GOAL,
+          measurable: true,
+          progress_state: "in_progress",
+          completion_percentage: 62.5,
+          progress: 63,
+        },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+
+    render(<GoalsPage />);
+    await waitFor(() => {
+      expect(screen.getByText("62.5%")).toBeInTheDocument();
+      expect(screen.queryByLabelText(/Progress/i)).not.toBeInTheDocument();
     });
   });
 });

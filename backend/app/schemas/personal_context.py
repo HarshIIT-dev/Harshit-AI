@@ -71,6 +71,11 @@ class ContextGoalItem(StrictContextModel):
     status: str
     priority: str
     progress: int = Field(ge=0, le=100)
+    measurable: bool = False
+    progress_state: Literal["not_yet_measurable", "in_progress", "completed"] = (
+        "not_yet_measurable"
+    )
+    completion_percentage: float | None = Field(default=None, ge=0.0, le=100.0)
     target_date: date | None = None
     provenance: ProvenanceMetadata
 

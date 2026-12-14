@@ -667,8 +667,18 @@ class GoalMilestone(Base):
             ondelete="CASCADE",
             name="fk_goal_milestones_goal_user",
         ),
+        ForeignKeyConstraint(
+            ["parent_milestone_id", "goal_id", "user_id"],
+            ["goal_milestones.id", "goal_milestones.goal_id", "goal_milestones.user_id"],
+            ondelete="CASCADE",
+            name="fk_goal_milestones_parent_owner",
+        ),
         UniqueConstraint("id", "user_id", name="uq_goal_milestones_id_user"),
         UniqueConstraint("id", "goal_id", "user_id", name="uq_goal_milestones_id_goal_user"),
+        CheckConstraint(
+            "parent_milestone_id IS NULL OR parent_milestone_id != id",
+            name="goal_milestone_no_self_parent",
+        ),
         CheckConstraint(
             "status IN ('pending', 'in_progress', 'blocked', 'completed', 'skipped')",
             name="goal_milestone_status",

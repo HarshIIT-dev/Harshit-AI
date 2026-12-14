@@ -42,6 +42,11 @@ export interface Goal {
   priority: Priority;
   target_date: string | null;
   progress: number;
+  measurable?: boolean;
+  progress_state?: "not_yet_measurable" | "in_progress" | "completed";
+  completion_percentage?: number | null;
+  evidence_completeness?: number | null;
+  dependency_readiness?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -380,6 +385,9 @@ export interface ContextGoalItem {
   status: string;
   priority: string;
   progress: number;
+  measurable?: boolean;
+  progress_state?: "not_yet_measurable" | "in_progress" | "completed";
+  completion_percentage?: number | null;
   target_date: string | null;
   provenance: ContextProvenanceMetadata;
 }

@@ -27,7 +27,6 @@ export function GoalsPage() {
   const [status, setStatus] = useState<GoalStatus>("active");
   const [priority, setPriority] = useState<Priority>("medium");
   const [targetDate, setTargetDate] = useState("");
-  const [progress, setProgress] = useState(0);
   const [submitting, setSubmitting] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<Goal | null>(null);
@@ -170,7 +169,6 @@ export function GoalsPage() {
     setStatus("active");
     setPriority("medium");
     setTargetDate("");
-    setProgress(0);
   }
 
   function startEdit(goal: Goal) {
@@ -181,7 +179,6 @@ export function GoalsPage() {
     setStatus(goal.status);
     setPriority(goal.priority);
     setTargetDate(goal.target_date ?? "");
-    setProgress(goal.progress);
   }
 
   async function handleSubmit(event: FormEvent) {
@@ -196,7 +193,6 @@ export function GoalsPage() {
         status,
         priority,
         target_date: targetDate || null,
-        progress,
       };
       if (editingId) {
         await api.updateGoal(editingId, payload);
@@ -333,18 +329,6 @@ export function GoalsPage() {
               </div>
             </div>
 
-            <div className="field">
-              <label htmlFor="goal-progress">Progress ({progress}%)</label>
-              <input
-                id="goal-progress"
-                type="range"
-                min={0}
-                max={100}
-                value={progress}
-                onChange={(e) => setProgress(Number(e.target.value))}
-              />
-            </div>
-
             <div style={{ display: "flex", gap: "0.5rem" }}>
               <button type="submit" className="btn btn-primary" disabled={submitting}>
                 {submitting ? "Saving..." : editingId ? "Update Goal" : "Create Goal"}
@@ -379,7 +363,21 @@ export function GoalsPage() {
                       <span className="badge">{goal.category}</span>
                       <span className="badge">{goal.status}</span>
                       <span className="badge">{goal.priority}</span>
-                      <span className="badge badge-success">{goal.progress}%</span>
+                      <span
+                        className={
+                          goal.measurable &&
+                          goal.completion_percentage !== null &&
+                          goal.completion_percentage !== undefined
+                            ? "badge badge-success"
+                            : "badge"
+                        }
+                      >
+                        {goal.measurable &&
+                        goal.completion_percentage !== null &&
+                        goal.completion_percentage !== undefined
+                          ? `${goal.completion_percentage}%`
+                          : "Not yet measurable"}
+                      </span>
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>

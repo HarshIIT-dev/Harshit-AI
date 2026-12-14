@@ -131,6 +131,7 @@ class MilestoneStatusUpdateRequest(StrictGoalModel):
     """Explicit owner request to update a GoalMilestone status."""
 
     status: MilestoneStatus
+    expected_goal_version: int | None = Field(default=None, ge=1)
 
 
 class GoalMilestoneDetailResponse(BaseModel):

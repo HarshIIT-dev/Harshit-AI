@@ -177,7 +177,6 @@ export const api = {
     status?: GoalStatus;
     priority?: Priority;
     target_date?: string | null;
-    progress?: number;
   }) =>
     request<Goal>("/api/v1/goals", {
       method: "POST",
@@ -193,7 +192,6 @@ export const api = {
       status: GoalStatus;
       priority: Priority;
       target_date: string | null;
-      progress: number;
     }>,
   ) =>
     request<Goal>(`/api/v1/goals/${id}`, {

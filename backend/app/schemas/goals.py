@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import date, datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -46,6 +47,13 @@ class GoalResponse(BaseModel):
     priority: Priority
     target_date: date | None
     progress: int
+    measurable: bool = False
+    progress_state: Literal["not_yet_measurable", "in_progress", "completed"] = (
+        "not_yet_measurable"
+    )
+    completion_percentage: float | None = Field(default=None, ge=0.0, le=100.0)
+    evidence_completeness: float | None = Field(default=None, ge=0.0, le=1.0)
+    dependency_readiness: float | None = Field(default=None, ge=0.0, le=1.0)
     version: int = 1
     created_at: datetime
     updated_at: datetime

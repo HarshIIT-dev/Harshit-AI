@@ -342,9 +342,14 @@ def approve_and_apply_proposal(
     goal = db.scalar(goal_stmt)
     if goal is None:
         raise GoalNotFoundError("Goal not found.")
+    if goal.status == "archived":
+        raise GoalProposalConflictError("Cannot apply proposal to an archived goal.")
     proposal_row = db.scalar(prop_stmt)
     if proposal_row is None:
         raise GoalNotFoundError("Goal proposal not found.")
+
+    if proposal_row.status == "EXPIRED":
+        raise GoalProposalConflictError("Goal proposal has expired.")
 
     if proposal_row.proposal_version != expected_proposal_version:
         raise GoalProposalConflictError(
@@ -360,7 +365,18 @@ def approve_and_apply_proposal(
     now = datetime.now(UTC)
     if _as_utc(proposal_row.expires_at) <= now:
         proposal_row.status = "EXPIRED"
+        proposal_row.proposal_version = int(proposal_row.proposal_version) + 1
         db.flush()
+        record_audit_event(
+            db,
+            actor_id=user_id,
+            event_type="goal_proposal.expired",
+            entity_type="goal_proposal",
+            entity_id=proposal_row.id,
+            metadata={"goal_id": str(goal_id)},
+        )
+        # Commit only the expiry transition before raising 409; no milestones were written.
+        db.commit()
         raise GoalProposalConflictError("Goal proposal has expired.")
 
     if goal.version != proposal_row.goal_version_at_creation:
@@ -442,8 +458,11 @@ def approve_and_apply_proposal(
     db.flush()
 
     progress = compute_goal_progress(db, user_id=user_id, goal=goal)
-    if progress.measurable and progress.completion_percentage is not None:
-        goal.progress = int(round(progress.completion_percentage))
+    goal.progress = (
+        int(round(progress.completion_percentage))
+        if progress.measurable and progress.completion_percentage is not None
+        else 0
+    )
     db.flush()
 
     record_audit_event(
@@ -470,16 +489,23 @@ def reject_goal_proposal(
     reason: str | None = None,
 ) -> GoalProposalResponse:
     """Explicitly reject a GoalProposal without mutating the Goal."""
-    goal = db.scalar(select(Goal).where(Goal.id == goal_id, Goal.user_id == user_id))
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    goal_stmt = select(Goal).where(Goal.id == goal_id, Goal.user_id == user_id)
+    prop_stmt = select(GoalProposal).where(
+        GoalProposal.id == proposal_id,
+        GoalProposal.goal_id == goal_id,
+        GoalProposal.user_id == user_id,
+    )
+    if is_pg:
+        goal_stmt = goal_stmt.with_for_update()
+        prop_stmt = prop_stmt.with_for_update()
+
+    goal = db.scalar(goal_stmt)
     if goal is None:
         raise GoalNotFoundError("Goal not found.")
-    row = db.scalar(
-        select(GoalProposal).where(
-            GoalProposal.id == proposal_id,
-            GoalProposal.goal_id == goal_id,
-            GoalProposal.user_id == user_id,
-        )
-    )
+    if goal.status == "archived":
+        raise GoalProposalConflictError("Cannot reject proposal for an archived goal.")
+    row = db.scalar(prop_stmt)
     if row is None:
         raise GoalNotFoundError("Goal proposal not found.")
     if row.proposal_version != expected_proposal_version:
@@ -515,16 +541,33 @@ def submit_milestone_evidence(
     reference: str | None = None,
     mark_ready_for_review: bool = True,
 ) -> GoalMilestone:
-    """Attach user-submitted evidence to a GoalMilestone."""
-    ms = db.scalar(
-        select(GoalMilestone).where(
-            GoalMilestone.id == milestone_id,
-            GoalMilestone.goal_id == goal_id,
-            GoalMilestone.user_id == user_id,
-        )
+    """Attach user-submitted evidence to a pending, in_progress, or blocked GoalMilestone."""
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    goal_stmt = select(Goal).where(Goal.id == goal_id, Goal.user_id == user_id)
+    ms_stmt = select(GoalMilestone).where(
+        GoalMilestone.id == milestone_id,
+        GoalMilestone.goal_id == goal_id,
+        GoalMilestone.user_id == user_id,
     )
+    if is_pg:
+        goal_stmt = goal_stmt.with_for_update()
+        ms_stmt = ms_stmt.with_for_update()
+
+    goal = db.scalar(goal_stmt)
+    if goal is None:
+        raise GoalNotFoundError("Goal not found.")
+    if goal.status == "archived":
+        raise GoalProposalConflictError("Cannot submit evidence for an archived goal.")
+
+    ms = db.scalar(ms_stmt)
     if ms is None:
         raise GoalNotFoundError("Goal milestone not found.")
+    if ms.status == "completed":
+        raise GoalProposalConflictError(
+            "Cannot submit evidence for a completed milestone; reopen it first if needed."
+        )
+    if ms.status == "skipped":
+        raise GoalProposalConflictError("Cannot submit evidence for a skipped milestone.")
 
     entries = list(ms.evidence_json or [])
     entries.append(
@@ -535,7 +578,10 @@ def submit_milestone_evidence(
         }
     )
     ms.evidence_json = entries
-    ms.evidence_status = "ready_for_review" if mark_ready_for_review else "awaiting_evidence"
+    if mark_ready_for_review:
+        ms.evidence_status = "ready_for_review"
+    elif ms.evidence_status not in ("ready_for_review", "verified"):
+        ms.evidence_status = "awaiting_evidence"
     db.flush()
     record_audit_event(
         db,
@@ -543,7 +589,11 @@ def submit_milestone_evidence(
         event_type="goal_milestone.evidence_submitted",
         entity_type="goal_milestone",
         entity_id=ms.id,
-        metadata={"goal_id": str(goal_id), "evidence_status": ms.evidence_status},
+        metadata={
+            "goal_id": str(goal_id),
+            "evidence_status": ms.evidence_status,
+            "evidence_count": len(entries),
+        },
     )
     return ms
 
@@ -555,18 +605,31 @@ def update_milestone_status(
     goal_id: uuid.UUID,
     milestone_id: uuid.UUID,
     new_status: str,
+    expected_goal_version: int | None = None,
 ) -> GoalMilestone:
-    """Deterministically update milestone status, enforcing prerequisites and evidence rules."""
-    goal = db.scalar(select(Goal).where(Goal.id == goal_id, Goal.user_id == user_id))
+    """Deterministically update milestone status, enforcing locks, prerequisites, and evidence."""
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    goal_stmt = select(Goal).where(Goal.id == goal_id, Goal.user_id == user_id)
+    ms_stmt = select(GoalMilestone).where(
+        GoalMilestone.id == milestone_id,
+        GoalMilestone.goal_id == goal_id,
+        GoalMilestone.user_id == user_id,
+    )
+    if is_pg:
+        goal_stmt = goal_stmt.with_for_update()
+        ms_stmt = ms_stmt.with_for_update()
+
+    goal = db.scalar(goal_stmt)
     if goal is None:
         raise GoalNotFoundError("Goal not found.")
-    ms = db.scalar(
-        select(GoalMilestone).where(
-            GoalMilestone.id == milestone_id,
-            GoalMilestone.goal_id == goal_id,
-            GoalMilestone.user_id == user_id,
+    if goal.status == "archived":
+        raise GoalProposalConflictError("Cannot update milestone status for an archived goal.")
+    if expected_goal_version is not None and int(goal.version) != expected_goal_version:
+        raise GoalProposalConflictError(
+            f"Stale goal version (expected {expected_goal_version}, actual {goal.version})."
         )
-    )
+
+    ms = db.scalar(ms_stmt)
     if ms is None:
         raise GoalNotFoundError("Goal milestone not found.")
 
@@ -585,14 +648,13 @@ def update_milestone_status(
             ).all()
         )
         if prereq_ids:
-            prereq_statuses = list(
-                db.scalars(
-                    select(GoalMilestone.status).where(
-                        GoalMilestone.id.in_(prereq_ids),
-                        GoalMilestone.user_id == user_id,
-                    )
-                ).all()
+            prereq_stmt = select(GoalMilestone.status).where(
+                GoalMilestone.id.in_(prereq_ids),
+                GoalMilestone.user_id == user_id,
             )
+            if is_pg:
+                prereq_stmt = prereq_stmt.with_for_update()
+            prereq_statuses = list(db.scalars(prereq_stmt).all())
             if any(st != "completed" for st in prereq_statuses):
                 raise GoalProposalConflictError(
                     "Cannot complete milestone before all prerequisite milestones are completed."
@@ -607,8 +669,11 @@ def update_milestone_status(
     db.flush()
 
     progress = compute_goal_progress(db, user_id=user_id, goal=goal)
-    if progress.measurable and progress.completion_percentage is not None:
-        goal.progress = int(round(progress.completion_percentage))
+    goal.progress = (
+        int(round(progress.completion_percentage))
+        if progress.measurable and progress.completion_percentage is not None
+        else 0
+    )
     db.flush()
 
     record_audit_event(
