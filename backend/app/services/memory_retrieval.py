@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import literal_column, select
+from sqlalchemy import literal_column, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
 
@@ -132,6 +132,10 @@ def retrieve_relevant_memories(
     project_id: uuid.UUID | None = None,
     goal_id: uuid.UUID | None = None,
     workflow_id: uuid.UUID | None = None,
+    domain_goal_ids: list[uuid.UUID] | None = None,
+    domain_project_ids: list[uuid.UUID] | None = None,
+    include_project_category: bool = False,
+    enforce_domain_filter: bool = False,
     limit: int = 25,
     record_access: bool = True,
 ) -> MemoryRetrievalResult:
@@ -162,13 +166,26 @@ def retrieve_relevant_memories(
     capped_limit = min(max(limit, 1), 50)
     dialect = db.bind.dialect.name if db.bind is not None else "sqlite"
 
-    base_filters = [
+    base_filters: list[Any] = [
         MemoryItem.user_id == user_id,
         MemoryItem.status == "active",
         MemoryItem.confirmation_status == "confirmed",
         MemoryItem.category.in_(active_categories),
         (MemoryItem.expires_at.is_(None)) | (MemoryItem.expires_at > now),
     ]
+    if enforce_domain_filter:
+        domain_clauses: list[Any] = []
+        if domain_goal_ids:
+            domain_clauses.append(MemoryItem.goal_id.in_(domain_goal_ids))
+        if domain_project_ids:
+            domain_clauses.append(MemoryItem.project_id.in_(domain_project_ids))
+        if include_project_category:
+            domain_clauses.append(MemoryItem.category == "project")
+        if not domain_clauses:
+            return MemoryRetrievalResult(
+                hits=[], considered_count=0, outcome="EMPTY", reason="EMPTY_DOMAIN_SCOPE"
+            )
+        base_filters.append(or_(*domain_clauses))
 
     candidate_rows: list[tuple[MemoryItem, float]] = []
 

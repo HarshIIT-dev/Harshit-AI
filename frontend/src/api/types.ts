@@ -662,7 +662,7 @@ export type DomainFocus =
       skills: string[];
       certifications_and_credentials: string[];
       career_projects: string[];
-      identified_skill_gaps: string[];
+      identified_skill_gaps: DomainObservation[];
     }
   | {
       domain: "learning";
@@ -670,7 +670,7 @@ export type DomainFocus =
       assessments_and_deadlines: DomainCommitmentItem[];
       evidence_backed_milestones: number;
       mastery_disclaimer: string;
-      identified_knowledge_gaps: string[];
+      identified_knowledge_gaps: DomainObservation[];
     }
   | {
       domain: "projects";

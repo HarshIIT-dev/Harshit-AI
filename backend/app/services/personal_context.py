@@ -590,6 +590,22 @@ def build_personal_context(
 
     if options.include_memories:
         mem_records: list[tuple[MemoryItem, float | None, list[uuid.UUID]]] = []
+        is_primary_domain_scope = (
+            options.scope in ("career", "learning", "projects", "personal")
+            and options.goal_id is None
+            and options.project_id is None
+        )
+        matching_goal_ids = (
+            [gid for gid, dom in goal_domain_map.items() if dom == options.scope]
+            if is_primary_domain_scope
+            else []
+        )
+        matching_proj_ids = (
+            [pid for pid, dom in project_domain_map.items() if dom == options.scope]
+            if is_primary_domain_scope
+            else []
+        )
+
         if options.query.strip():
             retrieval = retrieve_relevant_memories(
                 db,
@@ -597,6 +613,10 @@ def build_personal_context(
                 query=options.query,
                 project_id=options.project_id,
                 goal_id=options.goal_id,
+                domain_goal_ids=matching_goal_ids,
+                domain_project_ids=matching_proj_ids,
+                include_project_category=(options.scope == "projects"),
+                enforce_domain_filter=is_primary_domain_scope,
                 limit=min(limit * 2, 50),
                 record_access=False,
             )
@@ -613,6 +633,22 @@ def build_personal_context(
                 stmt = stmt.where(MemoryItem.project_id == options.project_id)
             if options.goal_id is not None:
                 stmt = stmt.where(MemoryItem.goal_id == options.goal_id)
+            if is_primary_domain_scope:
+                from typing import Any
+
+                scope_clauses: list[Any] = []
+                if matching_goal_ids:
+                    scope_clauses.append(MemoryItem.goal_id.in_(matching_goal_ids))
+                if matching_proj_ids:
+                    scope_clauses.append(MemoryItem.project_id.in_(matching_proj_ids))
+                if options.scope == "projects":
+                    scope_clauses.append(MemoryItem.category == "project")
+                if scope_clauses:
+                    from sqlalchemy import or_
+
+                    stmt = stmt.where(or_(*scope_clauses))
+                else:
+                    stmt = stmt.where(MemoryItem.id.is_(None))
             stmt = stmt.order_by(MemoryItem.updated_at.desc(), MemoryItem.id.asc()).limit(50)
             raw_mems = list(db.scalars(stmt).all())
             raw_ids = [m.id for m in raw_mems]

@@ -75,7 +75,7 @@ class CareerDomainFocus(StrictDomainModel):
     skills: list[str] = Field(default_factory=list)
     certifications_and_credentials: list[str] = Field(default_factory=list)
     career_projects: list[str] = Field(default_factory=list)
-    identified_skill_gaps: list[str] = Field(default_factory=list)
+    identified_skill_gaps: list[DomainObservation] = Field(default_factory=list)
 
 
 class LearningDomainFocus(StrictDomainModel):
@@ -89,7 +89,7 @@ class LearningDomainFocus(StrictDomainModel):
         "Task or milestone completion alone does not establish subject mastery "
         "without verified evidence."
     )
-    identified_knowledge_gaps: list[str] = Field(default_factory=list)
+    identified_knowledge_gaps: list[DomainObservation] = Field(default_factory=list)
 
 
 class ProjectsDomainFocus(StrictDomainModel):

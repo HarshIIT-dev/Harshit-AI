@@ -1,6 +1,6 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 6B.2 — Goal Version Integrity & Transaction Isolation Verified (awaiting independent review & human acceptance before Phase 6C)  
+**Current Phase:** Phase 6C.2 — Independent Audit Complete (Verdict: PASS; awaiting human acceptance before Phase 6D)  
 **Last Updated:** 2026-12-14
 
 ## Completed Work
@@ -79,18 +79,23 @@
 - **Services, APIs & UI (`goal_version.py`, `goal_intelligence.py`, `goal_progress.py`, `api/v1/goals.py`, `GoalsPage.tsx`):** Implemented bounded AI decomposition proposals (`MAX_PROPOSED_MILESTONES=12`, depth `<=2`, Kahn's DAG cycle check), centralized `lock_goal_for_mutation()` + `advance_goal_version()` across goal updates, proposal application, milestone creation, evidence submission, and milestone status updates (requiring `expected_goal_version` on `PATCH .../milestones/{id}/status`), isolated expiry persistence (`GoalProposalExpiredError` + `persist_expired_proposal()` after caller rollback), deterministic authoritative progress across `/goals`, `/dashboard/summary`, and `/personal-context`, and inline `GoalsPage` Goal Intelligence controls.
 - **Documentation:** Created [PHASE_6B_GOAL_INTELLIGENCE_ENGINE.md](PHASE_6B_GOAL_INTELLIGENCE_ENGINE.md), [PHASE_6B_INDEPENDENT_AUDIT.md](PHASE_6B_INDEPENDENT_AUDIT.md), [PHASE_6B_1_AUDIT_REMEDIATION.md](PHASE_6B_1_AUDIT_REMEDIATION.md), [PHASE_6B_1_FINAL_VERIFICATION.md](PHASE_6B_1_FINAL_VERIFICATION.md), and [PHASE_6B_2_VERSION_INTEGRITY.md](PHASE_6B_2_VERSION_INTEGRITY.md).
 
+### Phase 6C & 6C.1 (Domain Intelligence Foundation & Privacy/Provenance Remediation)
+- **Contracts & Services (`schemas/domains.py`, `services/domain_intelligence.py`, `services/identity_privacy.py`):** Added strongly typed domain contracts and four domain intelligence services (`CareerIntelligenceService`, `LearningIntelligenceService`, `ProjectsIntelligenceService`, `PersonalIntelligenceService`) composing Phase 6A `build_personal_context()` and Phase 6B `compute_goal_progress()`/`compute_goal_health()` with zero database migrations, recursive allowlisted identity sanitization (`identity_privacy.py`), typed `ai_inferred` gap provenance (`DomainObservation`), SQL pre-domain memory scoping (`personal_context.py`), and optional bounded `ModelProvider` advisory fallback (`"domain_intelligence"` role).
+- **Read-Only API & Frontend (`api/v1/domains.py`, `frontend/src/pages/DomainsPage.tsx`):** Added `GET /api/v1/domains`, `GET /api/v1/domains/{domain}/context`, and `GET /api/v1/domains/{domain}/summary` plus the **Domains** navigation tab and `DomainsPage` with `AbortController`/sequence-guarded switching and explicit `Deterministic Fact` vs `AI-Inferred` separation.
+- **Documentation:** Created [PHASE_6C_DOMAIN_INTELLIGENCE.md](PHASE_6C_DOMAIN_INTELLIGENCE.md), [PHASE_6C_INDEPENDENT_AUDIT.md](PHASE_6C_INDEPENDENT_AUDIT.md), [PHASE_6C_1_REMEDIATION.md](PHASE_6C_1_REMEDIATION.md), and [PHASE_6C_2_INDEPENDENT_AUDIT.md](PHASE_6C_2_INDEPENDENT_AUDIT.md).
+
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 93 passed, 2 skipped (opt-in live Gemini tests) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 32 passed against live PostgreSQL 16 (`paios_test`) |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 97 passed, 2 skipped (opt-in live Gemini tests) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 33 passed against live PostgreSQL 16 (`paios_test`) |
 | Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -q` (in `backend/`) | **Passed** — 11 passed, 1 skipped (opt-in live Gemini curation eval) |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests/backend ../tests/integration ../tests/evaluation` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 72 source files |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 76 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
-| Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 15 passed (`App.test.tsx`, `MemoryPage.test.tsx`, `PersonalContextPage.test.tsx`, `GoalsPage.test.tsx`) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-CksHmUm5.js` in 1.40s |
+| Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 18 passed (`App.test.tsx`, `MemoryPage.test.tsx`, `PersonalContextPage.test.tsx`, `GoalsPage.test.tsx`, `DomainsPage.test.tsx`) |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-B-WhIAKX.js` in 1.20s |
 
 ## Known Limitations
 

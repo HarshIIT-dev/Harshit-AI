@@ -207,6 +207,15 @@ export function DomainsPage() {
                     ? context.domain_focus.certifications_and_credentials.join(", ")
                     : "None recorded"}
                 </div>
+                {context.domain_focus.identified_skill_gaps.length > 0 && (
+                  <div style={{ marginTop: "0.35rem" }}>
+                    {context.domain_focus.identified_skill_gaps.map((gap, idx) => (
+                      <div key={idx}>
+                        <span className="badge">AI-Inferred</span> {gap.detail}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             {context.domain_focus.domain === "learning" && (
@@ -224,6 +233,15 @@ export function DomainsPage() {
                 <div style={{ fontSize: "0.85rem", marginTop: "0.25rem" }}>
                   {context.domain_focus.mastery_disclaimer}
                 </div>
+                {context.domain_focus.identified_knowledge_gaps.length > 0 && (
+                  <div style={{ marginTop: "0.35rem" }}>
+                    {context.domain_focus.identified_knowledge_gaps.map((gap, idx) => (
+                      <div key={idx}>
+                        <span className="badge">AI-Inferred</span> {gap.detail}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             {context.domain_focus.domain === "projects" && (

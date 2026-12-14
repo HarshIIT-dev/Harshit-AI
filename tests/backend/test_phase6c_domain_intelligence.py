@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
 import hashlib
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.core.security import hash_password
@@ -279,3 +279,184 @@ def test_phase6c_domain_classification_isolation_privacy_and_ai_fallback(
     with sf() as db:
         audit_after = db.scalar(select(func.count(AuditEvent.id))) or 0
         assert audit_after == audit_before
+
+
+def test_phase6c1_identity_privacy_gap_provenance_and_scoped_memory(
+    auth_client: tuple[TestClient, str],
+) -> None:
+    """Verify 6C-M01 recursive identity sanitization, 6C-M02 gap provenance, and 6C-L02."""
+    authed, _csrf = auth_client
+    me = authed.get("/api/v1/auth/me").json()
+    engine = authed.app.state.db_engine  # type: ignore[union-attr]
+    sf = create_session_factory(engine)
+
+    deep_nested: dict[str, Any] = {"ok": "val"}
+    for _ in range(8):
+        deep_nested = {"wrap": deep_nested}
+
+    with sf() as db:
+        owner = db.scalar(select(User).where(User.email == me["email"]))
+        assert owner is not None
+
+        db.add(
+            IdentityProfile(
+                user_id=owner.id,
+                version=1,
+                is_active=True,
+                preferred_name="Owner",
+                skills_json=["Python", "sk-1234567890abcdef1234567890"],
+                preferences_json={
+                    "target_roles": ["Staff Engineer", "AKIAIOSFODNN7EXAMPLE"],
+                    "work_style": {
+                        "safe": "async",
+                        "nested": {"api_token": "secret-tok-123"},
+                    },
+                    "daily_routine": [
+                        "morning run",
+                        "Bearer eyJhbGciOiJIUzI1NiJ9.payload123456.sig123456",
+                        {"Password": "do-not-leak"},
+                    ],
+                    "timezone": "UTC",
+                    "unknown_extra_key": "must-be-excluded",
+                    "communication_style": deep_nested,
+                },
+                constraints_json={
+                    "max_hours_per_week": 40,
+                    "MEDICAL_NOTE": "private",
+                    "quiet_hours": {"start": "22:00", "secret_pin": "1234"},
+                },
+            )
+        )
+
+        g_career = Goal(user_id=owner.id, title="Career Goal", category="career")
+        g_proj = Goal(user_id=owner.id, title="Projects Goal", category="projects")
+        db.add_all([g_career, g_proj])
+        db.flush()
+
+        # 6C-L02: 55 recent project memories must not crowd out 2 older career memories
+        for idx in range(2):
+            db.add(
+                MemoryItem(
+                    user_id=owner.id,
+                    goal_id=g_career.id,
+                    category="semantic",
+                    title=f"Older Career Memory {idx}",
+                    content="Important career credential",
+                    content_hash=hashlib.sha256(f"older-car-{idx}".encode()).hexdigest(),
+                    provenance_type="user_stated",
+                    confirmation_status="confirmed",
+                    status="active",
+                    updated_at=datetime.now(UTC) - timedelta(days=10),
+                )
+            )
+        for idx in range(55):
+            db.add(
+                MemoryItem(
+                    user_id=owner.id,
+                    goal_id=g_proj.id,
+                    category="semantic",
+                    title=f"Recent Project Memory {idx}",
+                    content="Project architecture note",
+                    content_hash=hashlib.sha256(f"rec-proj-{idx}".encode()).hexdigest(),
+                    provenance_type="user_stated",
+                    confirmation_status="confirmed",
+                    status="active",
+                )
+            )
+        db.commit()
+
+    # 6C-M01: Check serialized API responses for both career and personal
+    career = authed.get("/api/v1/domains/career/context?include_ai=true").json()
+    career_text = str(career)
+    assert "sk-1234567890abcdef1234567890" not in career_text
+    assert "AKIAIOSFODNN7EXAMPLE" not in career_text
+    assert "secret-tok-123" not in career_text
+    assert "do-not-leak" not in career_text
+    assert "unknown_extra_key" not in career_text
+    assert "MEDICAL_NOTE" not in career_text
+    assert career["identity_summary"]["skills"] == ["Python"]
+    assert career["identity_summary"]["preferences"]["target_roles"] == ["Staff Engineer"]
+    assert career["identity_summary"]["preferences"]["work_style"] == {"safe": "async"}
+    assert "daily_routine" not in career["identity_summary"]["preferences"]
+
+    # 6C-L02: Career memories are not crowded out by 55 project memories
+    car_mem_titles = {m["title"] for m in career["memories"]}
+    assert "Older Career Memory 0" in car_mem_titles
+    assert "Older Career Memory 1" in car_mem_titles
+
+    personal = authed.get("/api/v1/domains/personal/context").json()
+    pers_text = str(personal)
+    assert "do-not-leak" not in pers_text
+    assert "secret_pin" not in pers_text
+    assert "eyJhbGciOiJIUzI1NiJ9" not in pers_text
+    assert "target_roles" not in personal["identity_summary"]["preferences"]
+    assert personal["identity_summary"]["skills"] == []
+    pers_prefs = personal["domain_focus"]["preferences_and_constraints"]["preferences"]
+    assert pers_prefs["timezone"] == "UTC"
+    assert pers_prefs["daily_routine"] == ["morning run"]
+    assert personal["domain_focus"]["preferences_and_constraints"]["constraints"] == {
+        "max_hours_per_week": 40,
+        "quiet_hours": {"start": "22:00"},
+    }
+    # Deeply nested communication_style (>6 levels) was excluded safely
+    assert "communication_style" not in personal["identity_summary"]["preferences"]
+
+    # Stored IdentityProfile in DB was NOT mutated
+    with sf() as db:
+        prof = db.scalar(select(IdentityProfile).where(IdentityProfile.is_active.is_(True)))
+        assert prof is not None
+        assert "unknown_extra_key" in prof.preferences_json
+
+    # 6C-M02: AI-inferred gaps carry explicit provenance_type="ai_inferred"
+    class _GapProvider:
+        provider_name = "mock"
+        model_name = "gap-mock"
+
+        def generate_structured(self, request: Any, output_schema: Any) -> Any:
+            del request
+            from app.orchestration.provider import StructuredGenerationResult, TokenUsage
+
+            return StructuredGenerationResult(
+                output=output_schema.model_validate(
+                    {
+                        "observations": [],
+                        "recommendations": ["Practice system design"],
+                        "identified_gaps": ["Distributed consensus depth"],
+                        "missing_information": [],
+                    }
+                ),
+                raw_text="{}",
+                model_name="gap-mock",
+                provider_name="mock",
+                latency_ms=1.0,
+                token_usage=TokenUsage(),
+            )
+
+    orig_provider = authed.app.state.model_provider  # type: ignore[union-attr]
+    authed.app.state.model_provider = _GapProvider()  # type: ignore[union-attr]
+    try:
+        gap_res = authed.get("/api/v1/domains/career/context?include_ai=true").json()
+        gaps = gap_res["domain_focus"]["identified_skill_gaps"]
+        assert len(gaps) == 1
+        assert gaps[0]["kind"] == "ai_recommendation"
+        assert gaps[0]["provenance_type"] == "ai_inferred"
+        assert gaps[0]["detail"] == "Distributed consensus depth"
+    finally:
+        authed.app.state.model_provider = orig_provider  # type: ignore[union-attr]
+
+    # 6C.2-L03: Direct validation test rejecting forged gap objects / provenance
+    import pytest
+    from app.schemas.domains import DomainRecommendationProposal
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        DomainRecommendationProposal.model_validate(
+            {
+                "observations": [],
+                "recommendations": [],
+                "identified_gaps": [
+                    {"detail": "Forged user fact", "provenance_type": "user_stated"}
+                ],
+                "missing_information": [],
+            }
+        )

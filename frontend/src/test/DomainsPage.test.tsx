@@ -174,7 +174,16 @@ const CAREER_CTX: DomainContextResponse = {
     skills: ["Python", "PostgreSQL"],
     certifications_and_credentials: [],
     career_projects: [],
-    identified_skill_gaps: [],
+    identified_skill_gaps: [
+      {
+        kind: "ai_recommendation",
+        provenance_type: "ai_inferred",
+        title: "AI-Inferred Gap",
+        detail: "Distributed consensus practice",
+        confidence: 0.6,
+        supporting_entity_ids: [],
+      },
+    ],
   },
   limits: {
     max_items_per_section: 10,
@@ -220,7 +229,8 @@ describe("DomainsPage", () => {
     await waitFor(() => {
       expect(screen.getByText("Staff Engineer Track")).toBeInTheDocument();
       expect(screen.getByText("Deterministic Fact")).toBeInTheDocument();
-      expect(screen.getByText("AI-Inferred")).toBeInTheDocument();
+      expect(screen.getAllByText("AI-Inferred").length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText("Distributed consensus practice")).toBeInTheDocument();
       expect(screen.getByText(/Unclassified Records \(3\)/)).toBeInTheDocument();
     });
 
@@ -243,5 +253,33 @@ describe("DomainsPage", () => {
     await waitFor(() => {
       expect(screen.getByText("Domain service unavailable")).toBeInTheDocument();
     });
+  });
+
+  it("ignores stale responses when switching domains before an earlier request resolves", async () => {
+    let resolveCareer!: (val: DomainContextResponse) => void;
+    const careerPromise = new Promise<DomainContextResponse>((res) => {
+      resolveCareer = res;
+    });
+
+    vi.spyOn(api, "listDomains").mockResolvedValue(SAMPLE_OVERVIEW);
+    vi.spyOn(api, "getDomainContext").mockImplementation((dom) =>
+      dom === "career" ? careerPromise : Promise.resolve(EMPTY_LEARNING_CTX),
+    );
+
+    render(<DomainsPage />);
+
+    // Wait for initial debounced career call, then switch to learning before career resolves
+    await new Promise((r) => setTimeout(r, 200));
+    fireEvent.click(screen.getByRole("tab", { name: "Learning" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Completion does not equal mastery.")).toBeInTheDocument();
+    });
+
+    // Now resolve the stale career response; learning must remain active
+    resolveCareer(CAREER_CTX);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByText("Completion does not equal mastery.")).toBeInTheDocument();
+    expect(screen.queryByText("Staff Engineer Track")).not.toBeInTheDocument();
   });
 });

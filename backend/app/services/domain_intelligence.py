@@ -43,28 +43,19 @@ from app.schemas.personal_context import (
     DomainContextSummary,
     PersonalContextOptions,
     PersonalContextResponse,
+    UnifiedIdentityContext,
 )
 from app.services.goal_progress import (
     compute_goal_health,
     get_milestone_dependency_graph,
 )
+from app.services.identity_privacy import sanitize_identity_for_domain
 from app.services.personal_context import build_personal_context
 
 logger = logging.getLogger("paios.domain_intelligence")
 
 PRIMARY_DOMAINS: tuple[PrimaryDomain, ...] = ("career", "learning", "projects", "personal")
 _DOMAIN_AI_TIMEOUT_SECONDS = 30.0
-_SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
-    "secret",
-    "token",
-    "password",
-    "api_key",
-    "private_key",
-    "ssn",
-    "card",
-    "bank",
-    "medical",
-)
 
 
 class DomainIntelligenceService(Protocol):
@@ -263,7 +254,7 @@ def _generate_advisory_insights(
     blockers: list[DomainBlockerItem],
     commitments: list[DomainCommitmentItem],
     provider: ModelProvider | None,
-) -> tuple[list[DomainObservation], str, list[str]]:
+) -> tuple[list[DomainObservation], str, list[DomainObservation]]:
     """Request bounded advisory insights from ModelProvider; never fabricate on failure."""
     if provider is None:
         return [], "unavailable_fallback_deterministic", []
@@ -327,7 +318,17 @@ def _generate_advisory_insights(
                     confidence=0.6,
                 )
             )
-    gaps = [g.strip() for g in res.output.identified_gaps[:5] if g.strip()]
+    gaps = [
+        DomainObservation(
+            kind="ai_recommendation",
+            provenance_type="ai_inferred",
+            title="AI-Inferred Gap",
+            detail=g.strip()[:1000],
+            confidence=0.6,
+        )
+        for g in res.output.identified_gaps[:5]
+        if isinstance(g, str) and g.strip()
+    ]
     return ai_obs, "succeeded", gaps
 
 
@@ -342,10 +343,11 @@ class _BaseDomainIntelligenceService:
         *,
         user: User,
         ctx: PersonalContextResponse,
+        safe_identity: UnifiedIdentityContext,
         dep_graphs: list[MilestoneDependencyGraphResponse],
         blockers: list[DomainBlockerItem],
         commitments: list[DomainCommitmentItem],
-        ai_gaps: list[str],
+        ai_gaps: list[DomainObservation],
     ) -> DomainFocus:
         raise NotImplementedError
 
@@ -370,10 +372,11 @@ class _BaseDomainIntelligenceService:
                 max_serialized_bytes=max_serialized_bytes,
             )
         )
+        safe_identity = sanitize_identity_for_domain(ctx.identity, domain=self.domain)
 
         ai_recommendations: list[DomainObservation] = []
         provider_status: str = "not_requested"
-        ai_gaps: list[str] = []
+        ai_gaps: list[DomainObservation] = []
         if include_ai:
             ai_recommendations, provider_status, ai_gaps = _generate_advisory_insights(
                 domain=self.domain,
@@ -387,6 +390,7 @@ class _BaseDomainIntelligenceService:
             db,
             user=user,
             ctx=ctx,
+            safe_identity=safe_identity,
             dep_graphs=dep_graphs,
             blockers=blockers,
             commitments=commitments,
@@ -396,7 +400,7 @@ class _BaseDomainIntelligenceService:
         return DomainContextResponse(
             domain=self.domain,
             generated_at=datetime.now(UTC),
-            identity_summary=ctx.identity,
+            identity_summary=safe_identity,
             goals=ctx.active_goals,
             goal_health=health_list,
             milestones=ctx.relevant_milestones,
@@ -477,13 +481,14 @@ class CareerIntelligenceService(_BaseDomainIntelligenceService):
         *,
         user: User,
         ctx: PersonalContextResponse,
+        safe_identity: UnifiedIdentityContext,
         dep_graphs: list[MilestoneDependencyGraphResponse],
         blockers: list[DomainBlockerItem],
         commitments: list[DomainCommitmentItem],
-        ai_gaps: list[str],
+        ai_gaps: list[DomainObservation],
     ) -> CareerDomainFocus:
         del db, user, blockers, commitments
-        raw_roles = ctx.identity.preferences.get("target_roles")
+        raw_roles = safe_identity.preferences.get("target_roles")
         target_roles = (
             [str(r).strip() for r in raw_roles if str(r).strip()]
             if isinstance(raw_roles, list)
@@ -503,7 +508,7 @@ class CareerIntelligenceService(_BaseDomainIntelligenceService):
 
         return CareerDomainFocus(
             target_roles=target_roles,
-            skills=list(ctx.identity.skills),
+            skills=list(safe_identity.skills),
             certifications_and_credentials=creds,
             career_projects=[p.name for p in ctx.associated_projects],
             identified_skill_gaps=ai_gaps,
@@ -521,12 +526,13 @@ class LearningIntelligenceService(_BaseDomainIntelligenceService):
         *,
         user: User,
         ctx: PersonalContextResponse,
+        safe_identity: UnifiedIdentityContext,
         dep_graphs: list[MilestoneDependencyGraphResponse],
         blockers: list[DomainBlockerItem],
         commitments: list[DomainCommitmentItem],
-        ai_gaps: list[str],
+        ai_gaps: list[DomainObservation],
     ) -> LearningDomainFocus:
-        del db, user, blockers
+        del db, user, safe_identity, blockers
         subjects = [g.title for g in ctx.active_goals] + [
             p.name for p in ctx.associated_projects
         ]
@@ -564,12 +570,13 @@ class ProjectsIntelligenceService(_BaseDomainIntelligenceService):
         *,
         user: User,
         ctx: PersonalContextResponse,
+        safe_identity: UnifiedIdentityContext,
         dep_graphs: list[MilestoneDependencyGraphResponse],
         blockers: list[DomainBlockerItem],
         commitments: list[DomainCommitmentItem],
-        ai_gaps: list[str],
+        ai_gaps: list[DomainObservation],
     ) -> ProjectsDomainFocus:
-        del dep_graphs, commitments, ai_gaps
+        del safe_identity, dep_graphs, commitments, ai_gaps
         proj_ids = [p.id for p in ctx.associated_projects]
         refs: list[str] = []
         extra_blockers = 0
@@ -610,26 +617,17 @@ class PersonalIntelligenceService(_BaseDomainIntelligenceService):
         *,
         user: User,
         ctx: PersonalContextResponse,
+        safe_identity: UnifiedIdentityContext,
         dep_graphs: list[MilestoneDependencyGraphResponse],
         blockers: list[DomainBlockerItem],
         commitments: list[DomainCommitmentItem],
-        ai_gaps: list[str],
+        ai_gaps: list[DomainObservation],
     ) -> PersonalDomainFocus:
-        del db, user, dep_graphs, blockers, ai_gaps
-        safe_prefs = {
-            k: v
-            for k, v in ctx.identity.preferences.items()
-            if not any(tok in k.lower() for tok in _SENSITIVE_KEY_TOKENS)
-        }
-        safe_constraints = {
-            k: v
-            for k, v in ctx.identity.constraints.items()
-            if not any(tok in k.lower() for tok in _SENSITIVE_KEY_TOKENS)
-        }
+        del db, user, ctx, dep_graphs, blockers, ai_gaps
         return PersonalDomainFocus(
             preferences_and_constraints={
-                "preferences": safe_prefs,
-                "constraints": safe_constraints,
+                "preferences": safe_identity.preferences,
+                "constraints": safe_identity.constraints,
             },
             routines_and_commitments_count=len(commitments),
         )
