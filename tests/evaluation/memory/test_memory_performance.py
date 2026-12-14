@@ -122,6 +122,24 @@ def test_pg_retrieval_context_list_scale_benchmark(
         db.execute(text("ANALYZE memory_items"))
         db.commit()
 
+        # 3 unmeasured warm-up iterations per operation
+        for _ in range(3):
+            retrieve_relevant_memories(
+                db,
+                user_id=alice.id,
+                query="postgresql_gin_needle_token",
+                limit=10,
+                record_access=False,
+            )
+            build_workflow_memory_context(
+                db,
+                user_id=alice.id,
+                query="kubernetes prometheus telemetry",
+                max_items=10,
+                token_budget=1200,
+            )
+            list_memories_paginated(db, user_id=alice.id, limit=20, offset=0)
+
         retrieval_ms: list[float] = []
         for _ in range(25):
             t0 = time.perf_counter()
@@ -137,7 +155,7 @@ def test_pg_retrieval_context_list_scale_benchmark(
             assert res.hits[0].item.title == "Rare Benchmark Needle"
 
         context_ms: list[float] = []
-        for _ in range(15):
+        for _ in range(20):
             t0 = time.perf_counter()
             pkg = build_workflow_memory_context(
                 db,
@@ -150,7 +168,7 @@ def test_pg_retrieval_context_list_scale_benchmark(
             assert len(pkg.items) > 0
 
         list_ms: list[float] = []
-        for _ in range(15):
+        for _ in range(20):
             t0 = time.perf_counter()
             rows, total = list_memories_paginated(
                 db, user_id=alice.id, limit=20, offset=0
@@ -174,7 +192,7 @@ def test_pg_retrieval_context_list_scale_benchmark(
         )
 
         if target == 10000:
-            natural_plan = cast(
+            natural_selective = cast(
                 list[str],
                 list(
                     db.execute(
@@ -193,8 +211,7 @@ def test_pg_retrieval_context_list_scale_benchmark(
                     .all()
                 ),
             )
-            db.execute(text("SET LOCAL enable_seqscan = off"))
-            forced_owner_plan = cast(
+            natural_broad = cast(
                 list[str],
                 list(
                     db.execute(
@@ -204,26 +221,12 @@ def test_pg_retrieval_context_list_scale_benchmark(
                             "WHERE user_id = :uid AND status = 'active' "
                             "AND confirmation_status = 'confirmed' "
                             "AND search_vector @@ "
-                            "to_tsquery('english', 'postgresql_gin_needle_token') "
-                            "LIMIT 25"
+                            "to_tsquery('english', 'kubernetes | prometheus | telemetry') "
+                            "ORDER BY ts_rank_cd(search_vector, "
+                            "to_tsquery('english', 'kubernetes | prometheus | telemetry')) DESC, "
+                            "updated_at DESC LIMIT 50"
                         ),
                         {"uid": alice.id},
-                    )
-                    .scalars()
-                    .all()
-                ),
-            )
-            isolated_fts_gin_plan = cast(
-                list[str],
-                list(
-                    db.execute(
-                        text(
-                            "EXPLAIN (ANALYZE, BUFFERS) "
-                            "SELECT id, title FROM memory_items "
-                            "WHERE search_vector @@ "
-                            "to_tsquery('english', 'postgresql_gin_needle_token') "
-                            "LIMIT 25"
-                        )
                     )
                     .scalars()
                     .all()
@@ -231,14 +234,13 @@ def test_pg_retrieval_context_list_scale_benchmark(
             )
             db.rollback()
             explain_lines = {
-                "natural": natural_plan,
-                "forced_owner_diagnostic": forced_owner_plan,
-                "isolated_fts_gin_diagnostic": isolated_fts_gin_plan,
+                "natural_selective": natural_selective,
+                "natural_broad": natural_broad,
             }
 
     report = {
         "scales": scale_results,
-        "explain_10k_selective": explain_lines,
+        "explain_10k": explain_lines,
         "pool_checked_out_after": getattr(eval_pg_engine.pool, "checkedout", lambda: 0)(),
     }
     write_json_report(SCRATCH_REPORT_DIR / "phase5f_performance_metrics.json", report)
@@ -250,5 +252,5 @@ def test_pg_retrieval_context_list_scale_benchmark(
     assert last["list_p95_ms"] < 100.0, last
     assert any(
         "ix_memory_items_search_vector" in line
-        for line in explain_lines["isolated_fts_gin_diagnostic"]
+        for line in explain_lines["natural_selective"]
     ), explain_lines

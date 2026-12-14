@@ -17,6 +17,7 @@ from app.services.memory_admission import (
     evaluate_and_admit_candidate,
 )
 from app.services.memory_curation import MemoryCandidateProposal, TrustedSourceContext
+from app.services.memory_sensitivity import screen_memory_sensitivity
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -212,5 +213,19 @@ def test_archive_and_restore_preserves_non_rejected_invariants(
         serialized = str(ev.metadata_json or {})
         assert "wJalrXUtnFEMI" not in serialized
         assert "EXAMPLEKEY" not in serialized
+
+    # Prefixed env-var secrets must be blocked while benign prose passes
+    assert screen_memory_sensitivity(
+        title="DB Env", content="POSTGRES_PASSWORD=SyntheticNonDefaultPass123!"
+    ).blocked
+    assert screen_memory_sensitivity(
+        title="OpenAI Env", content="OPENAI_API_KEY=custom_non_sk_value_12345"
+    ).blocked
+    assert not screen_memory_sensitivity(
+        title="Cooking Note", content="My favorite secret recipe is spicy basil pasta."
+    ).blocked
+    assert not screen_memory_sensitivity(
+        title="Context Config", content="Token budget for workflow memory context is 1200."
+    ).blocked
 
     assert pytest.approx(1.0) == 1.0

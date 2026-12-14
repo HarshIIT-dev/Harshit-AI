@@ -62,11 +62,21 @@ class CurationCaseResult:
     reason: str
 
 
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return ordered
+
+
 def compute_precision_at_k(retrieved: list[str], relevant: set[str], k: int = 5) -> float:
-    """Compute Precision@k over the top-k retrieved keys."""
+    """Compute Precision@k over the top-k deduplicated retrieved keys."""
     if k <= 0:
         return 0.0
-    top_k = retrieved[:k]
+    top_k = _dedupe_preserve_order(retrieved)[:k]
     if not top_k:
         return 0.0
     hits = sum(1 for item in top_k if item in relevant)
@@ -75,18 +85,20 @@ def compute_precision_at_k(retrieved: list[str], relevant: set[str], k: int = 5)
 
 def compute_recall_at_k(retrieved: list[str], relevant: set[str], k: int = 5) -> float:
     """Compute Recall@k. Returns 1.0 when relevant is empty and nothing is retrieved."""
+    deduped = _dedupe_preserve_order(retrieved)
     if not relevant:
-        return 1.0 if not retrieved[:k] else 0.0
-    top_k = retrieved[:k]
+        return 1.0 if not deduped[:k] else 0.0
+    top_k = deduped[:k]
     hits = sum(1 for item in top_k if item in relevant)
     return hits / len(relevant)
 
 
 def compute_mrr(retrieved: list[str], relevant: set[str]) -> float:
     """Compute Mean Reciprocal Rank for a single query."""
+    deduped = _dedupe_preserve_order(retrieved)
     if not relevant:
-        return 1.0 if not retrieved else 0.0
-    for rank, key in enumerate(retrieved, start=1):
+        return 1.0 if not deduped else 0.0
+    for rank, key in enumerate(deduped, start=1):
         if key in relevant:
             return 1.0 / rank
     return 0.0
@@ -94,9 +106,10 @@ def compute_mrr(retrieved: list[str], relevant: set[str]) -> float:
 
 def compute_ndcg_at_k(retrieved: list[str], relevant: set[str], k: int = 5) -> float:
     """Compute binary-relevance nDCG@k."""
+    deduped = _dedupe_preserve_order(retrieved)
     if not relevant:
-        return 1.0 if not retrieved[:k] else 0.0
-    top_k = retrieved[:k]
+        return 1.0 if not deduped[:k] else 0.0
+    top_k = deduped[:k]
     dcg = 0.0
     for idx, key in enumerate(top_k, start=1):
         if key in relevant:
