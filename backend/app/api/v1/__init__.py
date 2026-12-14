@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from app.api.v1.activity import router as activity_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.dashboard import router as dashboard_router
+from app.api.v1.domains import router as domains_router
 from app.api.v1.goals import router as goals_router
 from app.api.v1.identity import router as identity_router
 from app.api.v1.memories import router as memories_router
@@ -26,3 +27,4 @@ v1_router.include_router(system_router)
 v1_router.include_router(memories_router)
 v1_router.include_router(identity_router)
 v1_router.include_router(personal_context_router)
+v1_router.include_router(domains_router)

@@ -6,6 +6,7 @@ import type { NavPage } from "./components/Layout";
 import { ActivityPage } from "./pages/ActivityPage";
 import { BootstrapPage } from "./pages/BootstrapPage";
 import { DashboardPage } from "./pages/DashboardPage";
+import { DomainsPage } from "./pages/DomainsPage";
 import { GoalsPage } from "./pages/GoalsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { MemoryPage } from "./pages/MemoryPage";
@@ -144,6 +145,7 @@ export function App() {
       {currentPage === "dashboard" && (
         <DashboardPage user={state.user} onNavigate={setCurrentPage} />
       )}
+      {currentPage === "domains" && <DomainsPage />}
       {currentPage === "workflows" && <WorkflowsPage />}
       {currentPage === "personal-context" && <PersonalContextPage />}
       {currentPage === "memory" && <MemoryPage />}

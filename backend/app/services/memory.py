@@ -34,6 +34,11 @@ from app.db.models import (
     Workflow,
 )
 from app.services.audit import record_audit_event
+from app.services.goal_version import (
+    GoalNotFoundError,
+    advance_goal_version,
+    lock_goal_for_mutation,
+)
 from app.services.memory_sensitivity import screen_memory_sensitivity
 
 DEFAULT_SOURCE_TRUST_BY_PROVENANCE: dict[str, str] = {
@@ -234,8 +239,11 @@ def create_goal_milestone(
     target_date: date | None = None,
     position: int = 0,
 ) -> GoalMilestone:
-    """Create a GoalMilestone on a Goal verified to belong to user_id."""
-    _assert_owned_goal(db, user_id, goal_id)
+    """Create a GoalMilestone on a Goal verified to belong to user_id and advance goal.version."""
+    try:
+        goal = lock_goal_for_mutation(db, user_id=user_id, goal_id=goal_id)
+    except GoalNotFoundError as exc:
+        raise MemoryNotFoundError(str(exc)) from exc
     milestone = GoalMilestone(
         user_id=user_id,
         goal_id=goal_id,
@@ -247,7 +255,7 @@ def create_goal_milestone(
         position=position,
     )
     db.add(milestone)
-    db.flush()
+    advance_goal_version(db, goal=goal)
     return milestone
 
 

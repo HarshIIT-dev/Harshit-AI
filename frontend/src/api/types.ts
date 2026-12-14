@@ -47,6 +47,7 @@ export interface Goal {
   completion_percentage?: number | null;
   evidence_completeness?: number | null;
   dependency_readiness?: number | null;
+  version?: number;
   created_at: string;
   updated_at: string;
 }
@@ -600,6 +601,115 @@ export interface GoalHealth {
   explanation: string;
   underlying_facts: string[];
   affected_milestone_ids: string[];
+}
+
+export type PrimaryDomain = "career" | "learning" | "projects" | "personal";
+
+export interface DomainBlockerItem {
+  entity_type: "goal_milestone" | "goal" | "task" | "memory_conflict";
+  entity_id: string;
+  title: string;
+  reason: string;
+  severity: "blocked" | "overdue" | "at_risk" | "conflict";
+}
+
+export interface DomainCommitmentItem {
+  entity_type: "task" | "milestone" | "goal";
+  entity_id: string;
+  title: string;
+  status: string;
+  due_or_target_date: string | null;
+  priority: string | null;
+}
+
+export interface DomainObservation {
+  kind: "deterministic_fact" | "ai_recommendation";
+  provenance_type: "user_stated" | "system_derived" | "ai_inferred";
+  title: string;
+  detail: string;
+  confidence: number | null;
+  supporting_entity_ids: string[];
+}
+
+export interface DomainSummaryItem {
+  domain: PrimaryDomain;
+  goal_count: number;
+  measurable_goal_count: number;
+  average_completion_percentage: number | null;
+  milestone_count: number;
+  project_count: number;
+  task_count: number;
+  decision_count: number;
+  memory_count: number;
+  blocker_count: number;
+  commitment_count: number;
+  has_sufficient_context: boolean;
+  missing_information_count: number;
+}
+
+export interface DomainListResponse {
+  schema_version: "1.0";
+  generated_at: string;
+  read_only: true;
+  domains: DomainSummaryItem[];
+  unclassified_counts: DomainContextSummary;
+}
+
+export type DomainFocus =
+  | {
+      domain: "career";
+      target_roles: string[];
+      skills: string[];
+      certifications_and_credentials: string[];
+      career_projects: string[];
+      identified_skill_gaps: string[];
+    }
+  | {
+      domain: "learning";
+      active_subjects_and_courses: string[];
+      assessments_and_deadlines: DomainCommitmentItem[];
+      evidence_backed_milestones: number;
+      mastery_disclaimer: string;
+      identified_knowledge_gaps: string[];
+    }
+  | {
+      domain: "projects";
+      project_count: number;
+      technical_decisions_count: number;
+      repository_and_resource_refs: string[];
+      active_blockers_count: number;
+    }
+  | {
+      domain: "personal";
+      preferences_and_constraints: Record<string, unknown>;
+      routines_and_commitments_count: number;
+      privacy_boundary_note: string;
+    };
+
+export interface DomainContextResponse {
+  schema_version: "1.0";
+  domain: PrimaryDomain;
+  generated_at: string;
+  read_only: true;
+  untrusted_data_notice: string;
+  identity_summary: UnifiedIdentityContext;
+  goals: ContextGoalItem[];
+  goal_health: GoalHealth[];
+  milestones: ContextMilestoneItem[];
+  milestone_dependencies: MilestoneDependencyGraph[];
+  projects: ContextProjectItem[];
+  tasks: ContextTaskItem[];
+  decisions: ContextDecisionItem[];
+  memories: ContextMemoryItem[];
+  outstanding_commitments: DomainCommitmentItem[];
+  blockers: DomainBlockerItem[];
+  unresolved_contradictions: ContextContradictionItem[];
+  missing_information: MissingInformationItem[];
+  deterministic_observations: DomainObservation[];
+  ai_recommendations: DomainObservation[];
+  provider_status: "not_requested" | "succeeded" | "unavailable_fallback_deterministic";
+  domain_focus: DomainFocus;
+  limits: ContextLimitsMetadata;
 }
 
 export interface GoalMilestoneDetail {

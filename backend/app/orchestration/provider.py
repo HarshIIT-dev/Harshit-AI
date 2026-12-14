@@ -468,6 +468,21 @@ class DeterministicMockProvider:
                 }
             )
 
+        if request.agent_role == "domain_intelligence":
+            return json.dumps(
+                {
+                    "observations": [
+                        "Domain context assembled from verified owner-scoped records."
+                    ],
+                    "recommendations": [
+                        "Review outstanding blockers and missing information before "
+                        "committing new work."
+                    ],
+                    "identified_gaps": [],
+                    "missing_information": [],
+                }
+            )
+
         if request.agent_role == "goal_intelligence":
             if scenario == "goal_cycle":
                 return json.dumps(

@@ -1,6 +1,6 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 6B.1 — Audit Remediation Verified (awaiting human acceptance before Phase 6C)  
+**Current Phase:** Phase 6B.2 — Goal Version Integrity & Transaction Isolation Verified (awaiting independent review & human acceptance before Phase 6C)  
 **Last Updated:** 2026-12-14
 
 ## Completed Work
@@ -74,23 +74,23 @@
 - **Read-Only API & Frontend (`backend/app/api/v1/personal_context.py`, `frontend/src/pages/PersonalContextPage.tsx`):** Added `GET /api/v1/personal-context` with strict parameter rejection (`422`), fail-closed ownership checks (`404`), exact serialized byte-budget trimming metadata, contradiction/missing-info reporting, and the `Personal Context` inspection page with `AbortController`/sequence-guarded domain switching and debounced search.
 - **Documentation:** Created [PHASE_6A_PERSONAL_INTELLIGENCE_FOUNDATION.md](PHASE_6A_PERSONAL_INTELLIGENCE_FOUNDATION.md), [PHASE_6A_INDEPENDENT_AUDIT.md](PHASE_6A_INDEPENDENT_AUDIT.md), and [PHASE_6_ROADMAP.md](PHASE_6_ROADMAP.md).
 
-### Phase 6B & 6B.1 (Goal Intelligence Engine & Audit Remediation)
+### Phase 6B, 6B.1 & 6B.2 (Goal Intelligence Engine, Audit Remediation & Version Integrity)
 - **Schema & Migrations (`0009_phase6b_goal_intelligence`, `0010_phase6b1_audit_remediation`):** Added `goals.version`, extended `goal_milestones` (`parent_milestone_id`, `weight`, `success_criteria_json`, `evidence_status`, `evidence_json`, `estimated_effort_hours`, `provenance_type`, `'blocked'` status, `goal_milestone_no_self_parent` check, and composite `fk_goal_milestones_parent_owner` FK), added `goal_milestone_dependencies` (same-goal/same-owner composite FKs), and `goal_proposals` (ADR-012).
-- **Services, APIs & UI (`goal_intelligence.py`, `goal_progress.py`, `api/v1/goals.py`, `GoalsPage.tsx`):** Implemented bounded AI decomposition proposals (`MAX_PROPOSED_MILESTONES=12`, depth `<=2`, Kahn's DAG cycle check), explicit approval/application with optimistic concurrency, durable expiry persistence, PostgreSQL `with_for_update()` locking on approve/reject/evidence/status, deterministic authoritative progress across `/goals`, `/dashboard/summary`, and `/personal-context` (removing the manual `goal-progress` slider), and inline `GoalsPage` Goal Intelligence controls.
-- **Documentation:** Created [PHASE_6B_GOAL_INTELLIGENCE_ENGINE.md](PHASE_6B_GOAL_INTELLIGENCE_ENGINE.md), [PHASE_6B_INDEPENDENT_AUDIT.md](PHASE_6B_INDEPENDENT_AUDIT.md), and [PHASE_6B_1_AUDIT_REMEDIATION.md](PHASE_6B_1_AUDIT_REMEDIATION.md).
+- **Services, APIs & UI (`goal_version.py`, `goal_intelligence.py`, `goal_progress.py`, `api/v1/goals.py`, `GoalsPage.tsx`):** Implemented bounded AI decomposition proposals (`MAX_PROPOSED_MILESTONES=12`, depth `<=2`, Kahn's DAG cycle check), centralized `lock_goal_for_mutation()` + `advance_goal_version()` across goal updates, proposal application, milestone creation, evidence submission, and milestone status updates (requiring `expected_goal_version` on `PATCH .../milestones/{id}/status`), isolated expiry persistence (`GoalProposalExpiredError` + `persist_expired_proposal()` after caller rollback), deterministic authoritative progress across `/goals`, `/dashboard/summary`, and `/personal-context`, and inline `GoalsPage` Goal Intelligence controls.
+- **Documentation:** Created [PHASE_6B_GOAL_INTELLIGENCE_ENGINE.md](PHASE_6B_GOAL_INTELLIGENCE_ENGINE.md), [PHASE_6B_INDEPENDENT_AUDIT.md](PHASE_6B_INDEPENDENT_AUDIT.md), [PHASE_6B_1_AUDIT_REMEDIATION.md](PHASE_6B_1_AUDIT_REMEDIATION.md), [PHASE_6B_1_FINAL_VERIFICATION.md](PHASE_6B_1_FINAL_VERIFICATION.md), and [PHASE_6B_2_VERSION_INTEGRITY.md](PHASE_6B_2_VERSION_INTEGRITY.md).
 
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
 | Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 93 passed, 2 skipped (opt-in live Gemini tests) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 30 passed against live PostgreSQL 16 (`paios_test`) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 32 passed against live PostgreSQL 16 (`paios_test`) |
 | Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -q` (in `backend/`) | **Passed** — 11 passed, 1 skipped (opt-in live Gemini curation eval) |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests/backend ../tests/integration ../tests/evaluation` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 71 source files |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 72 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
 | Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 15 passed (`App.test.tsx`, `MemoryPage.test.tsx`, `PersonalContextPage.test.tsx`, `GoalsPage.test.tsx`) |
-| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-BLXwcsU0.js` in 1.62s |
+| Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-CksHmUm5.js` in 1.40s |
 
 ## Known Limitations
 

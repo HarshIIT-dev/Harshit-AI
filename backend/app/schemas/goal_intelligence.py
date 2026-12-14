@@ -128,10 +128,10 @@ class MilestoneEvidenceSubmitRequest(StrictGoalModel):
 
 
 class MilestoneStatusUpdateRequest(StrictGoalModel):
-    """Explicit owner request to update a GoalMilestone status."""
+    """Explicit owner request to update a GoalMilestone status with optimistic concurrency."""
 
     status: MilestoneStatus
-    expected_goal_version: int | None = Field(default=None, ge=1)
+    expected_goal_version: int = Field(ge=1)
 
 
 class GoalMilestoneDetailResponse(BaseModel):

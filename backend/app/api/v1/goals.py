@@ -28,10 +28,12 @@ from app.services.audit import record_audit_event
 from app.services.goal_intelligence import (
     GoalNotFoundError,
     GoalProposalConflictError,
+    GoalProposalExpiredError,
     approve_and_apply_proposal,
     generate_goal_proposal,
     get_goal_proposal,
     list_goal_proposals,
+    persist_expired_proposal,
     reject_goal_proposal,
     submit_milestone_evidence,
     update_milestone_status,
@@ -42,6 +44,7 @@ from app.services.goal_progress import (
     compute_goal_progress,
     get_milestone_dependency_graph,
 )
+from app.services.goal_version import advance_goal_version, lock_goal_for_mutation
 
 router = APIRouter(prefix="/goals", tags=["goals"])
 
@@ -139,29 +142,46 @@ def update_goal(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> GoalResponse:
-    """Partially update a goal and record an audit event."""
-    goal = db.scalar(select(Goal).where(Goal.id == goal_id, Goal.user_id == user.id))
-    if goal is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Goal not found.")
+    """Partially update a goal with row locking and centralized version advancement."""
+    try:
+        goal = lock_goal_for_mutation(db, user_id=user.id, goal_id=goal_id)
+    except GoalNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     updates = payload.model_dump(exclude_unset=True)
     # Manual progress updates cannot overwrite deterministic milestone-calculated progress.
     updates.pop("progress", None)
+    expected_version = updates.pop("expected_version", None)
     for field, value in updates.items():
         if isinstance(value, str):
             value = value.strip()
         setattr(goal, field, value)
 
     if updates:
-        goal.version = int(goal.version) + 1
-        db.flush()
+        try:
+            new_version = advance_goal_version(
+                db, goal=goal, expected_version=expected_version
+            )
+        except GoalProposalConflictError as exc:
+            db.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         record_audit_event(
             db,
             actor_id=user.id,
             event_type="goal.updated",
             entity_type="goal",
             entity_id=goal.id,
-            metadata={"updated_fields": sorted(updates.keys()), "status": goal.status},
+            metadata={
+                "updated_fields": sorted(updates.keys()),
+                "status": goal.status,
+                "goal_version": new_version,
+            },
+        )
+    elif expected_version is not None and int(goal.version) != expected_version:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Stale goal version (expected {expected_version}, actual {goal.version}).",
         )
     return build_goal_response(db, user_id=user.id, goal=goal)
 
@@ -276,6 +296,7 @@ def approve_proposal_endpoint(
     goal_id: uuid.UUID,
     proposal_id: uuid.UUID,
     payload: GoalProposalDecisionRequest,
+    request: Request,
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> GoalProposalResponse:
@@ -292,6 +313,17 @@ def approve_proposal_endpoint(
         return res
     except GoalNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except GoalProposalExpiredError as exc:
+        db.rollback()
+        session_factory = getattr(request.app.state, "session_factory", None)
+        if session_factory is not None:
+            persist_expired_proposal(
+                session_factory=session_factory,
+                user_id=exc.user_id,
+                goal_id=exc.goal_id,
+                proposal_id=exc.proposal_id,
+            )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except GoalProposalConflictError as exc:
         db.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc

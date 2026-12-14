@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 
 import pytest
 from alembic import command
@@ -14,12 +15,17 @@ from app.db.session import create_db_engine, create_session_factory
 from app.orchestration.provider import DeterministicMockProvider
 from app.services.goal_intelligence import (
     GoalProposalConflictError,
+    GoalProposalExpiredError,
+    GoalVersionConflictError,
     approve_and_apply_proposal,
     generate_goal_proposal,
+    persist_expired_proposal,
     reject_goal_proposal,
     submit_milestone_evidence,
     update_milestone_status,
 )
+from app.services.goal_version import advance_goal_version, lock_goal_for_mutation
+from app.services.memory import create_goal_milestone
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -298,6 +304,15 @@ def test_pg_phase6b1_concurrency_expiry_reject_evidence_and_status(pg_clean_db: 
             )
             s.commit()
             return "applied"
+        except GoalProposalExpiredError as exc:
+            s.rollback()
+            persist_expired_proposal(
+                session_factory=factory,
+                user_id=exc.user_id,
+                goal_id=exc.goal_id,
+                proposal_id=exc.proposal_id,
+            )
+            return "conflict"
         except GoalProposalConflictError:
             s.rollback()
             return "conflict"
@@ -394,4 +409,265 @@ def test_pg_phase6b1_concurrency_expiry_reject_evidence_and_status(pg_clean_db: 
         assert len(ms_after.evidence_json) == 4
     finally:
         verify.close()
+        engine.dispose()
+
+
+@pytest.mark.postgres
+def test_pg_phase6b2_two_proposals_sequential_and_concurrent_only_one_applies(
+    pg_clean_db: str,
+) -> None:
+    """Phase 6B.2: Applying one proposal advances goal.version and invalidates competing ones."""
+    engine = create_db_engine(pg_clean_db)
+    factory = create_session_factory(engine)
+    seed = factory()
+    try:
+        alice = _make_user(seed, email="pg6b2-two@example.com", name="TwoProp")
+        goal = Goal(user_id=alice.id, title="Version Integrity Goal", category="career")
+        seed.add(goal)
+        seed.flush()
+
+        p1 = generate_goal_proposal(
+            seed, user=alice, goal_id=goal.id, provider=DeterministicMockProvider()
+        )
+        p2 = generate_goal_proposal(
+            seed, user=alice, goal_id=goal.id, provider=DeterministicMockProvider()
+        )
+        seed.commit()
+        alice_id, goal_id, p1_id, p2_id = alice.id, goal.id, p1.id, p2.id
+    finally:
+        seed.close()
+
+    # Sequential: p1 succeeds -> goal.version=2 -> p2 becomes stale -> retry p1 fails
+    s1 = factory()
+    try:
+        r1 = approve_and_apply_proposal(
+            s1,
+            user_id=alice_id,
+            goal_id=goal_id,
+            proposal_id=p1_id,
+            expected_proposal_version=1,
+        )
+        s1.commit()
+        assert r1.status == "APPLIED"
+        g_row = s1.scalar(select(Goal).where(Goal.id == goal_id))
+        assert g_row is not None and g_row.version == 2
+
+        with pytest.raises(GoalProposalConflictError, match="Stale proposal"):
+            approve_and_apply_proposal(
+                s1,
+                user_id=alice_id,
+                goal_id=goal_id,
+                proposal_id=p2_id,
+                expected_proposal_version=1,
+            )
+        s1.rollback()
+
+        with pytest.raises(GoalProposalConflictError):
+            approve_and_apply_proposal(
+                s1,
+                user_id=alice_id,
+                goal_id=goal_id,
+                proposal_id=p1_id,
+                expected_proposal_version=2,
+            )
+        s1.rollback()
+    finally:
+        s1.close()
+
+    # Concurrent barrier-synchronized: two new proposals from goal.version=2
+    seed2 = factory()
+    try:
+        alice_row = seed2.scalar(select(User).where(User.id == alice_id))
+        assert alice_row is not None
+        c1 = generate_goal_proposal(
+            seed2, user=alice_row, goal_id=goal_id, provider=DeterministicMockProvider()
+        )
+        c2 = generate_goal_proposal(
+            seed2, user=alice_row, goal_id=goal_id, provider=DeterministicMockProvider()
+        )
+        seed2.commit()
+        c1_id, c2_id = c1.id, c2.id
+    finally:
+        seed2.close()
+
+    barrier = Barrier(2)
+
+    def _apply_worker(prop_id: object) -> str:
+        s = factory()
+        try:
+            barrier.wait(timeout=10)
+            approve_and_apply_proposal(
+                s,
+                user_id=alice_id,
+                goal_id=goal_id,
+                proposal_id=prop_id,  # type: ignore[arg-type]
+                expected_proposal_version=1,
+            )
+            s.commit()
+            return "applied"
+        except GoalProposalConflictError:
+            s.rollback()
+            return "conflict"
+        finally:
+            s.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(_apply_worker, [c1_id, c2_id]))
+    assert outcomes.count("applied") == 1
+    assert outcomes.count("conflict") == 1
+
+    verify = factory()
+    try:
+        g_final = verify.scalar(select(Goal).where(Goal.id == goal_id))
+        assert g_final is not None and g_final.version == 3
+        ms_count = verify.scalar(
+            select(func.count(GoalMilestone.id)).where(GoalMilestone.goal_id == goal_id)
+        )
+        assert ms_count == 6  # 3 from p1 + 3 from winner of (c1, c2)
+    finally:
+        verify.close()
+        engine.dispose()
+
+
+@pytest.mark.postgres
+def test_pg_phase6b2_races_and_expiry_transaction_isolation(pg_clean_db: str) -> None:
+    """Phase 6B.2: Milestone/archive/status races and caller-session isolation on expiry."""
+    engine = create_db_engine(pg_clean_db)
+    factory = create_session_factory(engine)
+    seed = factory()
+    try:
+        alice = _make_user(seed, email="pg6b2-iso@example.com", name="Iso6B2")
+        g_race = Goal(user_id=alice.id, title="Race Goal", category="projects")
+        g_exp = Goal(user_id=alice.id, title="Expiry Iso Goal", category="career")
+        seed.add_all([g_race, g_exp])
+        seed.flush()
+
+        p_race = generate_goal_proposal(
+            seed, user=alice, goal_id=g_race.id, provider=DeterministicMockProvider()
+        )
+        p_exp = generate_goal_proposal(
+            seed, user=alice, goal_id=g_exp.id, provider=DeterministicMockProvider()
+        )
+        exp_row = seed.scalar(select(GoalProposal).where(GoalProposal.id == p_exp.id))
+        assert exp_row is not None
+        exp_row.expires_at = datetime.now(UTC) - timedelta(minutes=10)
+
+        ms = GoalMilestone(
+            user_id=alice.id,
+            goal_id=g_race.id,
+            title="Status Race MS",
+            position=0,
+            evidence_status="none",
+        )
+        seed.add(ms)
+        seed.commit()
+        alice_id, g_race_id, g_exp_id = alice.id, g_race.id, g_exp.id
+        p_race_id, p_exp_id, ms_id = p_race.id, p_exp.id, ms.id
+    finally:
+        seed.close()
+
+    # 1) Expiry does NOT commit unrelated pending caller changes in the same session
+    caller_s = factory()
+    try:
+        caller_s.add(
+            Goal(user_id=alice_id, title="Unrelated Uncommitted Goal", category="personal")
+        )
+        caller_s.flush()
+        with pytest.raises(GoalProposalExpiredError) as exc_info:
+            approve_and_apply_proposal(
+                caller_s,
+                user_id=alice_id,
+                goal_id=g_exp_id,
+                proposal_id=p_exp_id,
+                expected_proposal_version=1,
+            )
+        caller_s.rollback()
+        persist_expired_proposal(
+            session_factory=factory,
+            user_id=exc_info.value.user_id,
+            goal_id=exc_info.value.goal_id,
+            proposal_id=exc_info.value.proposal_id,
+        )
+    finally:
+        caller_s.close()
+
+    check_s = factory()
+    try:
+        unrelated = check_s.scalar(
+            select(Goal).where(Goal.user_id == alice_id, Goal.title == "Unrelated Uncommitted Goal")
+        )
+        assert unrelated is None
+        exp_after = check_s.scalar(select(GoalProposal).where(GoalProposal.id == p_exp_id))
+        assert exp_after is not None and exp_after.status == "EXPIRED"
+    finally:
+        check_s.close()
+
+    # 2) Concurrent milestone status update with same expected_goal_version -> 1 wins, 1 conflicts
+    b2 = Barrier(2)
+
+    def _ms_status_worker(target: str) -> str:
+        s = factory()
+        try:
+            b2.wait(timeout=10)
+            update_milestone_status(
+                s,
+                user_id=alice_id,
+                goal_id=g_race_id,
+                milestone_id=ms_id,
+                new_status=target,
+                expected_goal_version=1,
+            )
+            s.commit()
+            return "ok"
+        except GoalVersionConflictError:
+            s.rollback()
+            return "stale"
+        finally:
+            s.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        st_outcomes = list(pool.map(_ms_status_worker, ["in_progress", "blocked"]))
+    assert st_outcomes.count("ok") == 1
+    assert st_outcomes.count("stale") == 1
+
+    # 3) Concurrent create_goal_milestone vs archive + proposal apply (goal.version is now 2)
+    b3 = Barrier(2)
+
+    def _race_create_vs_archive(mode: str) -> str:
+        s = factory()
+        try:
+            b3.wait(timeout=10)
+            if mode == "create_ms":
+                create_goal_milestone(
+                    s, user_id=alice_id, goal_id=g_race_id, title="Raced MS", position=1
+                )
+            else:
+                g = lock_goal_for_mutation(s, user_id=alice_id, goal_id=g_race_id)
+                g.status = "archived"
+                advance_goal_version(s, goal=g)
+            s.commit()
+            return "ok"
+        finally:
+            s.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        race_outcomes = list(pool.map(_race_create_vs_archive, ["create_ms", "archive"]))
+    assert race_outcomes == ["ok", "ok"]
+
+    # Archived goal blocks proposal approval
+    s_arch = factory()
+    try:
+        with pytest.raises(GoalProposalConflictError, match="archived"):
+            approve_and_apply_proposal(
+                s_arch,
+                user_id=alice_id,
+                goal_id=g_race_id,
+                proposal_id=p_race_id,
+                expected_proposal_version=1,
+            )
+        s_arch.rollback()
+        g_final = s_arch.scalar(select(Goal).where(Goal.id == g_race_id))
+        assert g_final is not None and g_final.version == 4
+    finally:
+        s_arch.close()
         engine.dispose()

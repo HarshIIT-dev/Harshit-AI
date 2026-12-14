@@ -88,8 +88,9 @@ export function GoalsPage() {
     setIntelError(null);
     try {
       await api.approveGoalProposal(selectedGoal.id, prop.id, prop.proposal_version);
+      const refreshed = await api.getGoal(selectedGoal.id).catch(() => selectedGoal);
       await loadGoals();
-      await loadIntelligence(selectedGoal);
+      await loadIntelligence(refreshed);
     } catch (err) {
       setIntelError(err instanceof ApiError ? err.message : "Failed to approve proposal.");
     } finally {
@@ -122,7 +123,8 @@ export function GoalsPage() {
         mark_ready_for_review: true,
       });
       setEvidenceSummary((prev) => ({ ...prev, [milestoneId]: "" }));
-      await loadIntelligence(selectedGoal);
+      const refreshed = await api.getGoal(selectedGoal.id).catch(() => selectedGoal);
+      await loadIntelligence(refreshed);
     } catch (err) {
       setIntelError(err instanceof ApiError ? err.message : "Failed to submit evidence.");
     }
@@ -132,9 +134,15 @@ export function GoalsPage() {
     if (!selectedGoal) return;
     setIntelError(null);
     try {
-      await api.updateMilestoneStatus(selectedGoal.id, milestoneId, nextStatus);
+      await api.updateMilestoneStatus(
+        selectedGoal.id,
+        milestoneId,
+        nextStatus,
+        selectedGoal.version ?? 1,
+      );
+      const refreshed = await api.getGoal(selectedGoal.id).catch(() => selectedGoal);
       await loadGoals();
-      await loadIntelligence(selectedGoal);
+      await loadIntelligence(refreshed);
     } catch (err) {
       setIntelError(err instanceof ApiError ? err.message : "Failed to update milestone status.");
     }

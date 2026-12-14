@@ -197,7 +197,7 @@ def test_goal_intelligence_lifecycle_progress_health_and_security(
     early_comp = authed.patch(
         f"/api/v1/goals/{goal_id}/milestones/{m_build['id']}/status",
         headers=headers,
-        json={"status": "completed"},
+        json={"status": "completed", "expected_goal_version": 2},
     )
     assert early_comp.status_code == 409
 
@@ -206,7 +206,7 @@ def test_goal_intelligence_lifecycle_progress_health_and_security(
         authed.patch(
             f"/api/v1/goals/{goal_id}/milestones/{m_found['id']}/status",
             headers=headers,
-            json={"status": "completed"},
+            json={"status": "completed", "expected_goal_version": 2},
         ).status_code
         == 409
     )
@@ -221,7 +221,7 @@ def test_goal_intelligence_lifecycle_progress_health_and_security(
     comp_found = authed.patch(
         f"/api/v1/goals/{goal_id}/milestones/{m_found['id']}/status",
         headers=headers,
-        json={"status": "completed"},
+        json={"status": "completed", "expected_goal_version": 3},
     )
     assert comp_found.status_code == 200
 
@@ -229,7 +229,7 @@ def test_goal_intelligence_lifecycle_progress_health_and_security(
     no_ev = authed.patch(
         f"/api/v1/goals/{goal_id}/milestones/{m_build['id']}/status",
         headers=headers,
-        json={"status": "completed"},
+        json={"status": "completed", "expected_goal_version": 4},
     )
     assert no_ev.status_code == 409
 
@@ -244,7 +244,7 @@ def test_goal_intelligence_lifecycle_progress_health_and_security(
     comp_build = authed.patch(
         f"/api/v1/goals/{goal_id}/milestones/{m_build['id']}/status",
         headers=headers,
-        json={"status": "completed"},
+        json={"status": "completed", "expected_goal_version": 5},
     )
     assert comp_build.status_code == 200
     assert comp_build.json()["evidence_status"] == "verified"
@@ -265,7 +265,7 @@ def test_goal_intelligence_lifecycle_progress_health_and_security(
         json={"description": "Updated description bumps goal.version"},
     )
     assert upd.status_code == 200
-    assert upd.json()["version"] == 2
+    assert upd.json()["version"] == 7
 
     stale_app = authed.post(
         f"/api/v1/goals/{goal_id}/proposals/{prop2['id']}/approve",
@@ -422,7 +422,7 @@ def test_phase6b1_audit_remediation_unit_regressions(
         c.patch(
             f"/api/v1/goals/{goal_id}/milestones/{m1_id}/status",
             headers=headers,
-            json={"status": "in_progress"},
+            json={"status": "in_progress", "expected_goal_version": 3},
         ).status_code
         == 200
     )
@@ -440,7 +440,7 @@ def test_phase6b1_audit_remediation_unit_regressions(
         c.patch(
             f"/api/v1/goals/{goal_id}/milestones/{m2_id}/status",
             headers=headers,
-            json={"status": "blocked"},
+            json={"status": "blocked", "expected_goal_version": 5},
         ).status_code
         == 200
     )
@@ -457,7 +457,7 @@ def test_phase6b1_audit_remediation_unit_regressions(
         c.patch(
             f"/api/v1/goals/{goal_id}/milestones/{m1_id}/status",
             headers=headers,
-            json={"status": "completed"},
+            json={"status": "completed", "expected_goal_version": 7},
         ).status_code
         == 200
     )
@@ -473,7 +473,7 @@ def test_phase6b1_audit_remediation_unit_regressions(
         c.patch(
             f"/api/v1/goals/{goal_id}/milestones/{m3_id}/status",
             headers=headers,
-            json={"status": "skipped"},
+            json={"status": "skipped", "expected_goal_version": 8},
         ).status_code
         == 200
     )
@@ -504,7 +504,13 @@ def test_phase6b1_audit_remediation_unit_regressions(
     ctx_goal = next(item for item in ctx["active_goals"] if item["id"] == goal_id)
     assert ctx_goal["completion_percentage"] == 33.33
 
-    # 6B-L02: Stale expected_goal_version on milestone status update -> 409
+    # 6B-L02 & 6B.2: Missing expected_goal_version -> 422; stale expected_goal_version -> 409
+    missing_ms = c.patch(
+        f"/api/v1/goals/{goal_id}/milestones/{m2_id}/status",
+        headers=headers,
+        json={"status": "in_progress"},
+    )
+    assert missing_ms.status_code == 422
     stale_ms = c.patch(
         f"/api/v1/goals/{goal_id}/milestones/{m2_id}/status",
         headers=headers,
@@ -570,7 +576,7 @@ def test_phase6b1_audit_remediation_unit_regressions(
         c.patch(
             f"/api/v1/goals/{goal_id}/milestones/{m2_id}/status",
             headers=headers,
-            json={"status": "in_progress"},
+            json={"status": "in_progress", "expected_goal_version": 10},
         ).status_code
         == 409
     )

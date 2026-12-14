@@ -20,6 +20,7 @@ const SAMPLE_GOAL: Goal = {
   priority: "high",
   target_date: "2027-03-01",
   progress: 0,
+  version: 1,
   created_at: "2026-12-14T10:00:00Z",
   updated_at: "2026-12-14T10:00:00Z",
 };

@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.logging import correlation_id_ctx
 from app.db.models import Goal, GoalMilestone, GoalMilestoneDependency, GoalProposal, User
@@ -33,24 +33,31 @@ from app.services.goal_progress import (
     compute_goal_progress,
     validate_dependency_dag,
 )
+from app.services.goal_version import (
+    GoalIntelligenceError as GoalIntelligenceError,
+)
+from app.services.goal_version import (
+    GoalNotFoundError as GoalNotFoundError,
+)
+from app.services.goal_version import (
+    GoalProposalConflictError as GoalProposalConflictError,
+)
+from app.services.goal_version import (
+    GoalProposalExpiredError as GoalProposalExpiredError,
+)
+from app.services.goal_version import (
+    GoalVersionConflictError as GoalVersionConflictError,
+)
+from app.services.goal_version import (
+    advance_goal_version,
+    lock_goal_for_mutation,
+)
 from app.services.personal_context import build_personal_context, resolve_goal_domain
 
 logger = logging.getLogger("paios.goal_intelligence")
 
 DEFAULT_PROPOSAL_TTL_HOURS = 72
 _PROPOSAL_MODEL_TIMEOUT_SECONDS = 45.0
-
-
-class GoalIntelligenceError(ValueError):
-    """Base domain error for Goal Intelligence operations."""
-
-
-class GoalNotFoundError(GoalIntelligenceError):
-    """Raised when a goal, milestone, or proposal does not exist for the owner."""
-
-
-class GoalProposalConflictError(GoalIntelligenceError):
-    """Raised on stale goal version, proposal version conflict, or invalid lifecycle transition."""
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -329,21 +336,18 @@ def approve_and_apply_proposal(
     and DAG revalidation; never reopens already-completed milestones.
     """
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
-    goal_stmt = select(Goal).where(Goal.id == goal_id, Goal.user_id == user_id)
+    goal = lock_goal_for_mutation(db, user_id=user_id, goal_id=goal_id)
+    if goal.status == "archived":
+        raise GoalProposalConflictError("Cannot apply proposal to an archived goal.")
+
     prop_stmt = select(GoalProposal).where(
         GoalProposal.id == proposal_id,
         GoalProposal.goal_id == goal_id,
         GoalProposal.user_id == user_id,
     )
     if is_pg:
-        goal_stmt = goal_stmt.with_for_update()
         prop_stmt = prop_stmt.with_for_update()
 
-    goal = db.scalar(goal_stmt)
-    if goal is None:
-        raise GoalNotFoundError("Goal not found.")
-    if goal.status == "archived":
-        raise GoalProposalConflictError("Cannot apply proposal to an archived goal.")
     proposal_row = db.scalar(prop_stmt)
     if proposal_row is None:
         raise GoalNotFoundError("Goal proposal not found.")
@@ -364,20 +368,13 @@ def approve_and_apply_proposal(
 
     now = datetime.now(UTC)
     if _as_utc(proposal_row.expires_at) <= now:
-        proposal_row.status = "EXPIRED"
-        proposal_row.proposal_version = int(proposal_row.proposal_version) + 1
-        db.flush()
-        record_audit_event(
-            db,
-            actor_id=user_id,
-            event_type="goal_proposal.expired",
-            entity_type="goal_proposal",
-            entity_id=proposal_row.id,
-            metadata={"goal_id": str(goal_id)},
+        # Never commit caller's session; caller rolls back locks then persists expiry separately.
+        raise GoalProposalExpiredError(
+            "Goal proposal has expired.",
+            proposal_id=proposal_row.id,
+            goal_id=goal.id,
+            user_id=user_id,
         )
-        # Commit only the expiry transition before raising 409; no milestones were written.
-        db.commit()
-        raise GoalProposalConflictError("Goal proposal has expired.")
 
     if goal.version != proposal_row.goal_version_at_creation:
         raise GoalProposalConflictError(
@@ -463,7 +460,9 @@ def approve_and_apply_proposal(
         if progress.measurable and progress.completion_percentage is not None
         else 0
     )
-    db.flush()
+    new_goal_version = advance_goal_version(
+        db, goal=goal, expected_version=proposal_row.goal_version_at_creation
+    )
 
     record_audit_event(
         db,
@@ -474,9 +473,50 @@ def approve_and_apply_proposal(
         metadata={
             "goal_id": str(goal.id),
             "milestones_created": len(local_to_db_id),
+            "goal_version": new_goal_version,
         },
     )
     return _to_proposal_response(proposal_row, current_goal_version=goal.version)
+
+
+def persist_expired_proposal(
+    *,
+    session_factory: sessionmaker[Session],
+    user_id: uuid.UUID,
+    goal_id: uuid.UUID,
+    proposal_id: uuid.UUID,
+) -> None:
+    """Persist EXPIRED proposal state in an isolated transaction after caller rollback."""
+    exp_db = session_factory()
+    try:
+        stmt = select(GoalProposal).where(
+            GoalProposal.id == proposal_id,
+            GoalProposal.goal_id == goal_id,
+            GoalProposal.user_id == user_id,
+        )
+        if exp_db.bind is not None and exp_db.bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        row = exp_db.scalar(stmt)
+        if row is not None and row.status == "READY_FOR_REVIEW":
+            now = datetime.now(UTC)
+            if _as_utc(row.expires_at) <= now:
+                row.status = "EXPIRED"
+                row.proposal_version = int(row.proposal_version) + 1
+                exp_db.flush()
+                record_audit_event(
+                    exp_db,
+                    actor_id=user_id,
+                    event_type="goal_proposal.expired",
+                    entity_type="goal_proposal",
+                    entity_id=row.id,
+                    metadata={"goal_id": str(goal_id)},
+                )
+        exp_db.commit()
+    except Exception:
+        exp_db.rollback()
+        raise
+    finally:
+        exp_db.close()
 
 
 def reject_goal_proposal(
@@ -490,21 +530,17 @@ def reject_goal_proposal(
 ) -> GoalProposalResponse:
     """Explicitly reject a GoalProposal without mutating the Goal."""
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
-    goal_stmt = select(Goal).where(Goal.id == goal_id, Goal.user_id == user_id)
+    goal = lock_goal_for_mutation(db, user_id=user_id, goal_id=goal_id)
+    if goal.status == "archived":
+        raise GoalProposalConflictError("Cannot reject proposal for an archived goal.")
     prop_stmt = select(GoalProposal).where(
         GoalProposal.id == proposal_id,
         GoalProposal.goal_id == goal_id,
         GoalProposal.user_id == user_id,
     )
     if is_pg:
-        goal_stmt = goal_stmt.with_for_update()
         prop_stmt = prop_stmt.with_for_update()
 
-    goal = db.scalar(goal_stmt)
-    if goal is None:
-        raise GoalNotFoundError("Goal not found.")
-    if goal.status == "archived":
-        raise GoalProposalConflictError("Cannot reject proposal for an archived goal.")
     row = db.scalar(prop_stmt)
     if row is None:
         raise GoalNotFoundError("Goal proposal not found.")
@@ -542,22 +578,18 @@ def submit_milestone_evidence(
     mark_ready_for_review: bool = True,
 ) -> GoalMilestone:
     """Attach user-submitted evidence to a pending, in_progress, or blocked GoalMilestone."""
+    goal = lock_goal_for_mutation(db, user_id=user_id, goal_id=goal_id)
+    if goal.status == "archived":
+        raise GoalProposalConflictError("Cannot submit evidence for an archived goal.")
+
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
-    goal_stmt = select(Goal).where(Goal.id == goal_id, Goal.user_id == user_id)
     ms_stmt = select(GoalMilestone).where(
         GoalMilestone.id == milestone_id,
         GoalMilestone.goal_id == goal_id,
         GoalMilestone.user_id == user_id,
     )
     if is_pg:
-        goal_stmt = goal_stmt.with_for_update()
         ms_stmt = ms_stmt.with_for_update()
-
-    goal = db.scalar(goal_stmt)
-    if goal is None:
-        raise GoalNotFoundError("Goal not found.")
-    if goal.status == "archived":
-        raise GoalProposalConflictError("Cannot submit evidence for an archived goal.")
 
     ms = db.scalar(ms_stmt)
     if ms is None:
@@ -582,7 +614,7 @@ def submit_milestone_evidence(
         ms.evidence_status = "ready_for_review"
     elif ms.evidence_status not in ("ready_for_review", "verified"):
         ms.evidence_status = "awaiting_evidence"
-    db.flush()
+    new_goal_version = advance_goal_version(db, goal=goal)
     record_audit_event(
         db,
         actor_id=user_id,
@@ -593,6 +625,7 @@ def submit_milestone_evidence(
             "goal_id": str(goal_id),
             "evidence_status": ms.evidence_status,
             "evidence_count": len(entries),
+            "goal_version": new_goal_version,
         },
     )
     return ms
@@ -609,25 +642,21 @@ def update_milestone_status(
 ) -> GoalMilestone:
     """Deterministically update milestone status, enforcing locks, prerequisites, and evidence."""
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
-    goal_stmt = select(Goal).where(Goal.id == goal_id, Goal.user_id == user_id)
+    goal = lock_goal_for_mutation(db, user_id=user_id, goal_id=goal_id)
+    if goal.status == "archived":
+        raise GoalProposalConflictError("Cannot update milestone status for an archived goal.")
+    if expected_goal_version is not None and int(goal.version) != expected_goal_version:
+        raise GoalVersionConflictError(
+            f"Stale goal version (expected {expected_goal_version}, actual {goal.version})."
+        )
+
     ms_stmt = select(GoalMilestone).where(
         GoalMilestone.id == milestone_id,
         GoalMilestone.goal_id == goal_id,
         GoalMilestone.user_id == user_id,
     )
     if is_pg:
-        goal_stmt = goal_stmt.with_for_update()
         ms_stmt = ms_stmt.with_for_update()
-
-    goal = db.scalar(goal_stmt)
-    if goal is None:
-        raise GoalNotFoundError("Goal not found.")
-    if goal.status == "archived":
-        raise GoalProposalConflictError("Cannot update milestone status for an archived goal.")
-    if expected_goal_version is not None and int(goal.version) != expected_goal_version:
-        raise GoalProposalConflictError(
-            f"Stale goal version (expected {expected_goal_version}, actual {goal.version})."
-        )
 
     ms = db.scalar(ms_stmt)
     if ms is None:
@@ -674,7 +703,9 @@ def update_milestone_status(
         if progress.measurable and progress.completion_percentage is not None
         else 0
     )
-    db.flush()
+    new_goal_version = advance_goal_version(
+        db, goal=goal, expected_version=expected_goal_version
+    )
 
     record_audit_event(
         db,
@@ -682,6 +713,10 @@ def update_milestone_status(
         event_type="goal_milestone.status_updated",
         entity_type="goal_milestone",
         entity_id=ms.id,
-        metadata={"goal_id": str(goal_id), "status": new_status},
+        metadata={
+            "goal_id": str(goal_id),
+            "status": new_status,
+            "goal_version": new_goal_version,
+        },
     )
     return ms

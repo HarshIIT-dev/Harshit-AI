@@ -31,6 +31,7 @@ class GoalUpdate(BaseModel):
     priority: Priority | None = None
     target_date: date | None = None
     progress: int | None = Field(default=None, ge=0, le=100)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class GoalResponse(BaseModel):

@@ -6,6 +6,8 @@ import type {
   AuditEvent,
   ContextScope,
   DashboardSummary,
+  DomainContextResponse,
+  DomainListResponse,
   Goal,
   GoalHealth,
   GoalMilestoneDetail,
@@ -26,6 +28,7 @@ import type {
   PaginatedResponse,
   PersonalContextSnapshot,
   Plan,
+  PrimaryDomain,
   Priority,
   Project,
   ProjectStatus,
@@ -169,6 +172,8 @@ export const api = {
     const qs = search.toString();
     return request<PaginatedResponse<Goal>>(`/api/v1/goals${qs ? `?${qs}` : ""}`);
   },
+
+  getGoal: (id: string) => request<Goal>(`/api/v1/goals/${id}`),
 
   createGoal: (payload: {
     title: string;
@@ -511,12 +516,36 @@ export const api = {
       },
     ),
 
-  updateMilestoneStatus: (goalId: string, milestoneId: string, status: MilestoneStatus) =>
+  updateMilestoneStatus: (
+    goalId: string,
+    milestoneId: string,
+    status: MilestoneStatus,
+    expectedGoalVersion: number,
+  ) =>
     request<GoalMilestoneDetail>(
       `/api/v1/goals/${goalId}/milestones/${milestoneId}/status`,
       {
         method: "PATCH",
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status, expected_goal_version: expectedGoalVersion }),
       },
     ),
+
+  listDomains: (signal?: AbortSignal) =>
+    request<DomainListResponse>("/api/v1/domains", { signal }),
+
+  getDomainContext: (
+    domain: PrimaryDomain,
+    params?: { q?: string; include_ai?: boolean; max_items?: number },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set("q", params.q);
+    if (params?.include_ai) qs.set("include_ai", "true");
+    if (params?.max_items) qs.set("max_items", String(params.max_items));
+    const query = qs.toString();
+    return request<DomainContextResponse>(
+      `/api/v1/domains/${domain}/context${query ? `?${query}` : ""}`,
+      { signal },
+    );
+  },
 };
