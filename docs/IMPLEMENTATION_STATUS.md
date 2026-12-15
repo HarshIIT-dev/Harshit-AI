@@ -1,7 +1,7 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 6C.2 — Independent Audit Complete (Verdict: PASS; awaiting human acceptance before Phase 6D)  
-**Last Updated:** 2026-12-14
+**Current Phase:** Phase 6C Formally Accepted; Phase 6D.0 — Intelligent Planning & Prioritization Architecture & Design Complete (awaiting human approval before Phase 6D.1)  
+**Last Updated:** 2026-12-15
 
 ## Completed Work
 
@@ -82,14 +82,18 @@
 ### Phase 6C & 6C.1 (Domain Intelligence Foundation & Privacy/Provenance Remediation)
 - **Contracts & Services (`schemas/domains.py`, `services/domain_intelligence.py`, `services/identity_privacy.py`):** Added strongly typed domain contracts and four domain intelligence services (`CareerIntelligenceService`, `LearningIntelligenceService`, `ProjectsIntelligenceService`, `PersonalIntelligenceService`) composing Phase 6A `build_personal_context()` and Phase 6B `compute_goal_progress()`/`compute_goal_health()` with zero database migrations, recursive allowlisted identity sanitization (`identity_privacy.py`), typed `ai_inferred` gap provenance (`DomainObservation`), SQL pre-domain memory scoping (`personal_context.py`), and optional bounded `ModelProvider` advisory fallback (`"domain_intelligence"` role).
 - **Read-Only API & Frontend (`api/v1/domains.py`, `frontend/src/pages/DomainsPage.tsx`):** Added `GET /api/v1/domains`, `GET /api/v1/domains/{domain}/context`, and `GET /api/v1/domains/{domain}/summary` plus the **Domains** navigation tab and `DomainsPage` with `AbortController`/sequence-guarded switching and explicit `Deterministic Fact` vs `AI-Inferred` separation.
-- **Documentation:** Created [PHASE_6C_DOMAIN_INTELLIGENCE.md](PHASE_6C_DOMAIN_INTELLIGENCE.md), [PHASE_6C_INDEPENDENT_AUDIT.md](PHASE_6C_INDEPENDENT_AUDIT.md), [PHASE_6C_1_REMEDIATION.md](PHASE_6C_1_REMEDIATION.md), and [PHASE_6C_2_INDEPENDENT_AUDIT.md](PHASE_6C_2_INDEPENDENT_AUDIT.md).
+- **Documentation:** Created [PHASE_6C_DOMAIN_INTELLIGENCE.md](PHASE_6C_DOMAIN_INTELLIGENCE.md), [PHASE_6C_INDEPENDENT_AUDIT.md](PHASE_6C_INDEPENDENT_AUDIT.md), [PHASE_6C_1_REMEDIATION.md](PHASE_6C_1_REMEDIATION.md), [PHASE_6C_2_INDEPENDENT_AUDIT.md](PHASE_6C_2_INDEPENDENT_AUDIT.md), [PHASE_6C_3_REMEDIATION.md](PHASE_6C_3_REMEDIATION.md), and [PHASE_6C_4_FINAL_ACCEPTANCE_AUDIT.md](PHASE_6C_4_FINAL_ACCEPTANCE_AUDIT.md).
+
+### Phase 6D.0 (Intelligent Planning & Prioritization — Design Only)
+- **Design Deliverables:** Created [PHASE_6D_ARCHITECTURE.md](PHASE_6D_ARCHITECTURE.md), [PHASE_6D_DATA_MODEL.md](PHASE_6D_DATA_MODEL.md), [PHASE_6D_API_DESIGN.md](PHASE_6D_API_DESIGN.md), [PHASE_6D_PLANNING_ALGORITHM.md](PHASE_6D_PLANNING_ALGORITHM.md), [PHASE_6D_EVALUATION_PLAN.md](PHASE_6D_EVALUATION_PLAN.md), [PHASE_6D_IMPLEMENTATION_PLAN.md](PHASE_6D_IMPLEMENTATION_PLAN.md), plus `ADR-013` and `ADR-014` in [DECISIONS_LOG.md](DECISIONS_LOG.md).
+- **Strict Scope:** Design only; no application code, migrations, API routes, or frontend components were modified.
 
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
 | Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 97 passed, 2 skipped (opt-in live Gemini tests) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 33 passed against live PostgreSQL 16 (`paios_test`) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 34 passed against live PostgreSQL 16 (`paios_test`) |
 | Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -q` (in `backend/`) | **Passed** — 11 passed, 1 skipped (opt-in live Gemini curation eval) |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests/backend ../tests/integration ../tests/evaluation` (in `backend/`) | **Passed** — All checks passed |
 | Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 76 source files |
@@ -105,4 +109,4 @@
 
 ## Recommended Next Step
 
-Review and approve **Phase 6B** (`docs/PHASE_6B_GOAL_INTELLIGENCE_ENGINE.md`) before proceeding to Phase 6C.
+Review and approve **Phase 6D.0** design documents (`docs/PHASE_6D_*.md`) before starting Phase 6D.1 implementation.

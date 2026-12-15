@@ -53,3 +53,11 @@
 ## ADR-012 — Persistent Goal Intelligence Proposals & Same-Goal Composite Milestone Dependencies (Phase 6B)
 **Decision:** Persist AI-generated goal decompositions in `goal_proposals` (bound to `goal_version_at_creation`, `proposal_version`, and `expires_at`) and represent milestone prerequisites in `goal_milestone_dependencies` with composite `(milestone_id, goal_id, user_id)` foreign keys, rather than letting Gemini mutate `GoalMilestone` directly or storing untyped dependency IDs in JSON.
 **Reason:** Guarantees database-level same-owner/same-goal referential integrity, deterministic Kahn DAG cycle rejection, stale-proposal detection, and `SELECT ... FOR UPDATE` protection against duplicate concurrent proposal application.
+
+## ADR-013 — Deterministic Greedy Topological Planning Core Without Execution Coupling (Phase 6D)
+**Decision:** Build the Phase 6D Planning & Prioritization Engine using a deterministic 7-factor normalized scoring model, dependency-readiness gate (reusing `get_milestone_dependency_graph()`), and greedy topological daily/weekly capacity bin-packer, with Gemini restricted to an optional `"planning_advisor"` explanation/trade-off role (`provenance_type="ai_inferred"`). Keep `planning_plans` separate from `approval_requests`.
+**Reason:** Avoids premature ILP/MILP solver or LangGraph dependencies, guarantees 100% explainable and reproducible schedules, never invents unconfigured working hours, and keeps planning approvals strictly separated from Phase 3A/6E tool-execution approvals (`ApprovalRequest`).
+
+## ADR-014 — Explicit User-Configurable Capacity Settings & Non-Destructive Plan Revisions (Phase 6D)
+**Decision:** Represent daily/weekly working hours, buffer ratio, fixed commitments, and cross-domain caps in a dedicated `planning_capacity_settings` table rather than inventing default schedules from `IdentityProfile`, and represent plan revisions as new `planning_plans` rows (`supersedes_plan_id`, `source_state_hash`) rather than mutating `APPROVED` plans in place.
+**Reason:** Prevents silent overcommitment from assumed working hours, detects stale plans deterministically when tasks/deadlines change, and preserves user-approved decisions under `SELECT ... FOR UPDATE` concurrency control.
