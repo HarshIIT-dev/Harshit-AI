@@ -6,10 +6,17 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
-from app.db.models import PlanningCapacitySettings, PlanningPlan, PlanningPlanItem, User
+from app.db.models import (
+    PlanningCapacitySettings,
+    PlanningInputFence,
+    PlanningPlan,
+    PlanningPlanItem,
+    User,
+)
 from app.schemas.domains import PrimaryDomain
 from app.schemas.planning import (
     CapacitySettingsState,
@@ -37,6 +44,32 @@ from app.services.planning_scoring import SCORING_MODEL_VERSION
 
 def _as_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def _lock_input_fence(db: Session, *, user_id: uuid.UUID) -> None:
+    """Acquire owner-scoped planning_input_fences row lock before reading source inputs.
+
+    Lock order is strictly: planning_input_fences -> planning_plans (deadlock-free).
+    """
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if is_pg:
+        db.execute(
+            text(
+                "INSERT INTO planning_input_fences (user_id, input_version, updated_at) "
+                "VALUES (:uid, 1, now()) ON CONFLICT (user_id) DO NOTHING"
+            ),
+            {"uid": user_id},
+        )
+        db.scalar(
+            select(PlanningInputFence.input_version)
+            .where(PlanningInputFence.user_id == user_id)
+            .with_for_update()
+        )
+    else:
+        existing = db.get(PlanningInputFence, user_id)
+        if existing is None:
+            db.add(PlanningInputFence(user_id=user_id, input_version=1))
+            db.flush()
 
 
 def _lock_plan(db: Session, *, user_id: uuid.UUID, proposal_id: uuid.UUID) -> PlanningPlan:
@@ -386,6 +419,7 @@ def refresh_planning_proposal_freshness(
     db: Session, *, user: User, proposal_id: uuid.UUID
 ) -> PlanningProposalResponse:
     """Persist EXPIRED or STALE if a READY_FOR_REVIEW proposal is no longer valid."""
+    _lock_input_fence(db, user_id=user.id)
     plan = _lock_plan(db, user_id=user.id, proposal_id=proposal_id)
     now = datetime.now(UTC)
     stale, exp, reason = _check_freshness(db, user=user, plan=plan, now=now)
@@ -427,6 +461,7 @@ def adjust_planning_proposal(
     payload: PlanningProposalAdjustRequest,
 ) -> PlanningProposalResponse:
     """Apply a bounded manual review adjustment while enforcing all scheduling invariants."""
+    _lock_input_fence(db, user_id=user.id)
     plan = _lock_plan(db, user_id=user.id, proposal_id=proposal_id)
     now = datetime.now(UTC)
 
@@ -582,6 +617,7 @@ def approve_planning_proposal(
     note: str | None = None,
 ) -> PlanningProposalResponse:
     """Atomically validate freshness and approve a planning proposal (no task execution)."""
+    _lock_input_fence(db, user_id=user.id)
     plan = _lock_plan(db, user_id=user.id, proposal_id=proposal_id)
 
     # Idempotency: repeated approval of already-APPROVED proposal with matching version
@@ -654,7 +690,10 @@ def approve_planning_proposal(
     plan.approved_at = now
     plan.decision_by_user_id = user.id
     plan.approval_note = note.strip() if note else None
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        raise PlanningConflictError("Concurrent approval scope conflict.") from exc
 
     record_audit_event(
         db,
@@ -728,6 +767,7 @@ def persist_terminal_planning_state(
     """Persist EXPIRED or STALE status in an isolated transaction after caller rollback."""
     iso_db = session_factory()
     try:
+        _lock_input_fence(iso_db, user_id=user_id)
         plan = _lock_plan(iso_db, user_id=user_id, proposal_id=proposal_id)
         if plan.status in ("DRAFT", "READY_FOR_REVIEW"):
             now = datetime.now(UTC)

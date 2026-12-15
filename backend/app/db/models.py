@@ -1345,6 +1345,19 @@ class PlanningPlan(Base):
         CheckConstraint("end_date >= start_date", name="planning_plan_date_order"),
         CheckConstraint("plan_version >= 1", name="planning_plan_version_positive"),
         Index("ix_planning_plans_user_horizon_status", "user_id", "horizon", "status"),
+        Index(
+            "uq_planning_plans_one_approved_per_scope",
+            "user_id",
+            "horizon",
+            "start_date",
+            "end_date",
+            "scope_domain",
+            "scope_goal_id",
+            unique=True,
+            postgresql_nulls_not_distinct=True,
+            postgresql_where=text("status = 'APPROVED'"),
+            sqlite_where=text("status = 'APPROVED'"),
+        ),
     )
 
 
@@ -1417,4 +1430,24 @@ class PlanningPlanItem(Base):
             name="planning_item_score_range",
         ),
         Index("ix_planning_items_plan_rank", "plan_id", "rank_position"),
+    )
+
+
+class PlanningInputFence(Base):
+    """Per-owner monotonic revision fence for serializing planning approvals vs source edits."""
+
+    __tablename__ = "planning_input_fences"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    input_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("input_version >= 1", name="planning_input_fence_version_positive"),
     )

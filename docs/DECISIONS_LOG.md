@@ -77,3 +77,7 @@
 ## ADR-018 — Planning Lifecycle Immutability Triggers & Isolated Stale/Expiry Persistence (Phase 6D.2)
 **Decision:** Enforce `planning_plans` / `planning_plan_items` historical immutability via PostgreSQL triggers (`0014_phase6d2_lifecycle`) allowing only `APPROVED -> SUPERSEDED`, persist `EXPIRED` and `STALE` states in an isolated `session_factory` transaction after caller rollback, and keep planning approvals strictly separate from Phase 3A `ApprovalRequest` execution records.
 **Reason:** Prevents ORM, bulk, or raw SQL tampering with historical approved plans, avoids uncommitted-state leaks on `409` rollbacks, and guarantees plan approval never authorizes task execution.
+
+## ADR-019 — Per-Owner `planning_input_fences` & `NULLS NOT DISTINCT` Approval Uniqueness (Phase 6D.2.1)
+**Decision:** Maintain a per-owner `planning_input_fences` row bumped by `AFTER` triggers on all 7 planning-input tables, acquire `planning_input_fences FOR UPDATE` before `planning_plans FOR UPDATE` and freshness checks, enforce one `APPROVED` plan per scope/window via `uq_planning_plans_one_approved_per_scope` (`NULLS NOT DISTINCT`), and unconditionally block raw `DELETE` on historical plans/items without any GUC bypass (`0015_phase6d2_1_remediation`).
+**Reason:** Eliminates `READ COMMITTED` stale-source approval TOCTOU and concurrent supersession phantom races without changing the global isolation level, and removes spoofable `set_config` deletion bypasses.
