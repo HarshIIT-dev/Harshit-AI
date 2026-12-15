@@ -192,10 +192,24 @@ class Task(Base):
     goal_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("goals.id", ondelete="SET NULL"), nullable=True
     )
+    milestone_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     title: Mapped[str] = mapped_column(String(240), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     priority: Mapped[str] = mapped_column(String(32), nullable=False, default="medium")
+    estimated_effort_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
+    is_hard_deadline: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    parallel_prep_allowed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    task_role: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="milestone_execution",
+        server_default="milestone_execution",
+    )
     due_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -208,8 +222,17 @@ class Task(Base):
     user: Mapped["User"] = relationship(back_populates="tasks")
     project: Mapped["Project | None"] = relationship(back_populates="tasks")
     goal: Mapped["Goal | None"] = relationship(back_populates="tasks")
+    goal_links: Mapped[list["TaskGoalLink"]] = relationship(
+        back_populates="task", cascade="all, delete-orphan"
+    )
 
     __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_tasks_id_user"),
+        ForeignKeyConstraint(
+            ["milestone_id", "user_id"],
+            ["goal_milestones.id", "goal_milestones.user_id"],
+            name="fk_tasks_milestone_user",
+        ),
         CheckConstraint(
             "status IN ('pending', 'in_progress', 'completed', 'cancelled')",
             name="task_status",
@@ -218,7 +241,17 @@ class Task(Base):
             "priority IN ('low', 'medium', 'high', 'critical')",
             name="task_priority",
         ),
+        CheckConstraint(
+            "estimated_effort_hours IS NULL OR "
+            "(estimated_effort_hours > 0.0 AND estimated_effort_hours <= 500.0)",
+            name="task_effort_positive_bounded",
+        ),
+        CheckConstraint(
+            "task_role IN ('milestone_execution', 'preparatory')",
+            name="task_role_valid",
+        ),
         Index("ix_tasks_user_status_due", "user_id", "status", "due_date"),
+        Index("ix_tasks_milestone", "milestone_id"),
     )
 
 
@@ -1119,4 +1152,253 @@ class MemoryFeedback(Base):
         ),
         Index("ix_memory_feedback_memory", "memory_id"),
         Index("ix_memory_feedback_user", "user_id"),
+    )
+
+
+class TaskGoalLink(Base):
+    """Owner-scoped multi-goal association for tasks contributing to multiple goals."""
+
+    __tablename__ = "task_goal_links"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    task_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    goal_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    contribution_weight: Mapped[float] = mapped_column(
+        Float, nullable=False, default=1.0, server_default="1.0"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    task: Mapped["Task"] = relationship(back_populates="goal_links")
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["task_id", "user_id"],
+            ["tasks.id", "tasks.user_id"],
+            ondelete="CASCADE",
+            name="fk_task_goal_links_task_user",
+        ),
+        ForeignKeyConstraint(
+            ["goal_id", "user_id"],
+            ["goals.id", "goals.user_id"],
+            ondelete="CASCADE",
+            name="fk_task_goal_links_goal_user",
+        ),
+        UniqueConstraint("task_id", "goal_id", name="uq_task_goal_links_pair"),
+        CheckConstraint(
+            "contribution_weight > 0.0 AND contribution_weight <= 1.0",
+            name="task_goal_link_weight_range",
+        ),
+        Index("ix_task_goal_links_user_goal", "user_id", "goal_id"),
+    )
+
+
+class PlanningCapacitySettings(Base):
+    """Explicit user-configured daily/weekly availability and planning constraints."""
+
+    __tablename__ = "planning_capacity_settings"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    weekday_capacity_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
+    weekend_capacity_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
+    weekly_capacity_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
+    buffer_ratio: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.15, server_default="0.15"
+    )
+    max_domain_share_ratio: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.60, server_default="0.60"
+    )
+    existing_commitments_hours_per_day: Mapped[dict[str, float]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    day_off_dates_json: Mapped[list[str]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "weekday_capacity_hours IS NULL OR "
+            "(weekday_capacity_hours >= 0.0 AND weekday_capacity_hours <= 16.0)",
+            name="planning_weekday_cap_range",
+        ),
+        CheckConstraint(
+            "weekend_capacity_hours IS NULL OR "
+            "(weekend_capacity_hours >= 0.0 AND weekend_capacity_hours <= 16.0)",
+            name="planning_weekend_cap_range",
+        ),
+        CheckConstraint(
+            "weekly_capacity_hours IS NULL OR "
+            "(weekly_capacity_hours >= 0.0 AND weekly_capacity_hours <= 112.0)",
+            name="planning_weekly_cap_range",
+        ),
+        CheckConstraint(
+            "buffer_ratio >= 0.0 AND buffer_ratio <= 0.5",
+            name="planning_buffer_ratio_range",
+        ),
+        CheckConstraint(
+            "max_domain_share_ratio >= 0.25 AND max_domain_share_ratio <= 1.0",
+            name="planning_domain_share_range",
+        ),
+        CheckConstraint("version >= 1", name="planning_capacity_version_positive"),
+    )
+
+
+class PlanningPlan(Base):
+    """Persistent owner-scoped daily/weekly/goal/domain plan snapshot."""
+
+    __tablename__ = "planning_plans"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    horizon: Mapped[str] = mapped_column(String(32), nullable=False)
+    scope_domain: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    scope_goal_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="DRAFT")
+    plan_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    supersedes_plan_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("planning_plans.id", ondelete="SET NULL"), nullable=True
+    )
+    source_state_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    capacity_summary_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    cross_domain_summary_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    ai_advisory_json: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
+    missing_information_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    approval_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    items: Mapped[list["PlanningPlanItem"]] = relationship(
+        back_populates="plan",
+        cascade="all, delete-orphan",
+        order_by="PlanningPlanItem.rank_position",
+    )
+
+    __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_planning_plans_id_user"),
+        ForeignKeyConstraint(
+            ["scope_goal_id", "user_id"],
+            ["goals.id", "goals.user_id"],
+            name="fk_planning_plans_scope_goal_user",
+        ),
+        CheckConstraint(
+            "horizon IN ('daily', 'weekly', 'goal', 'domain', 'cross_domain')",
+            name="planning_plan_horizon",
+        ),
+        CheckConstraint(
+            "scope_domain IS NULL OR scope_domain IN "
+            "('career', 'learning', 'projects', 'personal')",
+            name="planning_plan_scope_domain",
+        ),
+        CheckConstraint(
+            "status IN ('DRAFT', 'READY_FOR_REVIEW', 'APPROVED', 'REJECTED', "
+            "'SUPERSEDED', 'EXPIRED')",
+            name="planning_plan_status",
+        ),
+        CheckConstraint("end_date >= start_date", name="planning_plan_date_order"),
+        CheckConstraint("plan_version >= 1", name="planning_plan_version_positive"),
+        Index("ix_planning_plans_user_horizon_status", "user_id", "horizon", "status"),
+    )
+
+
+class PlanningPlanItem(Base):
+    """Normalized task/milestone allocation row belonging to a PlanningPlan."""
+
+    __tablename__ = "planning_plan_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    plan_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    task_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    milestone_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    goal_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    domain: Mapped[str] = mapped_column(String(32), nullable=False)
+    scheduled_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    bucket: Mapped[str] = mapped_column(String(32), nullable=False)
+    rank_position: Mapped[int] = mapped_column(Integer, nullable=False)
+    priority_score: Mapped[float] = mapped_column(Float, nullable=False)
+    estimated_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
+    is_user_pinned: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    score_breakdown_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    explanation_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    blocker_reasons_json: Mapped[list[str]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    plan: Mapped["PlanningPlan"] = relationship(back_populates="items")
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["plan_id", "user_id"],
+            ["planning_plans.id", "planning_plans.user_id"],
+            ondelete="CASCADE",
+            name="fk_planning_items_plan_user",
+        ),
+        ForeignKeyConstraint(
+            ["task_id", "user_id"],
+            ["tasks.id", "tasks.user_id"],
+            name="fk_planning_items_task_user",
+        ),
+        ForeignKeyConstraint(
+            ["milestone_id", "user_id"],
+            ["goal_milestones.id", "goal_milestones.user_id"],
+            name="fk_planning_items_milestone_user",
+        ),
+        CheckConstraint(
+            "domain IN ('career', 'learning', 'projects', 'personal', 'unclassified')",
+            name="planning_item_domain",
+        ),
+        CheckConstraint(
+            "bucket IN ('must_do', 'should_do', 'optional', 'deferred', 'blocked')",
+            name="planning_item_bucket",
+        ),
+        CheckConstraint("rank_position >= 1", name="planning_item_rank_positive"),
+        CheckConstraint(
+            "priority_score >= 0.0 AND priority_score <= 100.0",
+            name="planning_item_score_range",
+        ),
+        Index("ix_planning_items_plan_rank", "plan_id", "rank_position"),
     )

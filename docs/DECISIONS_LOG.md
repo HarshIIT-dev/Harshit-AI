@@ -61,3 +61,11 @@
 ## ADR-014 — Explicit User-Configurable Capacity Settings & Non-Destructive Plan Revisions (Phase 6D)
 **Decision:** Represent daily/weekly working hours, buffer ratio, fixed commitments, and cross-domain caps in a dedicated `planning_capacity_settings` table rather than inventing default schedules from `IdentityProfile`, and represent plan revisions as new `planning_plans` rows (`supersedes_plan_id`, `source_state_hash`) rather than mutating `APPROVED` plans in place.
 **Reason:** Prevents silent overcommitment from assumed working hours, detects stale plans deterministically when tasks/deadlines change, and preserves user-approved decisions under `SELECT ... FOR UPDATE` concurrency control.
+
+## ADR-015 — Two-Pass Soft Cross-Domain Balancing & PostgreSQL Column-Specific Nullable Composite FKs (Phase 6D.1)
+**Decision:** Enforce `max_domain_share_ratio` (`0.60`) in a first scheduling pass and fill remaining unused capacity in a second pass, and use PostgreSQL `ON DELETE SET NULL (<nullable_col>)` for nullable composite owner FKs (`tasks.milestone_id`, `planning_plans.scope_goal_id`, `planning_plan_items.task_id`/`milestone_id`).
+**Reason:** Guarantees available capacity is never wasted solely to satisfy a soft domain-balance preference, while preserving `NOT NULL` `user_id` columns on `ON DELETE SET NULL` cascades in PostgreSQL 16.
+
+## ADR-016 — Priority-Tier Scheduling, `task_role` Preparatory Guard, & DB Milestone-Goal Triggers (Phase 6D.1.1)
+**Decision:** Schedule tasks by priority tier (`must_do` -> `should_do` -> `optional`) with soft domain balancing confined within `should_do`/`optional` tiers, add `tasks.task_role` (`'milestone_execution'` | `'preparatory'`) required alongside `parallel_prep_allowed=True` to bypass open prerequisites, and enforce task-milestone goal consistency via PostgreSQL triggers (`0012_phase6d1_1_remediation`).
+**Reason:** Prevents lower-priority tasks from displacing `must_do` work under soft domain balancing, stops execution tasks from bypassing dependencies via a single boolean, and enforces cross-goal milestone integrity even under direct ORM/bulk/raw SQL writes.

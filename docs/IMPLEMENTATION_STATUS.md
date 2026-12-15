@@ -1,6 +1,6 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 6C Formally Accepted; Phase 6D.0 — Intelligent Planning & Prioritization Architecture & Design Complete (awaiting human approval before Phase 6D.1)  
+**Current Phase:** Phase 6D.1.1 — Scheduling Priority & Integrity Remediation Implemented & Verified (awaiting independent review & human acceptance before Phase 6D.2)  
 **Last Updated:** 2026-12-15
 
 ## Completed Work
@@ -84,19 +84,20 @@
 - **Read-Only API & Frontend (`api/v1/domains.py`, `frontend/src/pages/DomainsPage.tsx`):** Added `GET /api/v1/domains`, `GET /api/v1/domains/{domain}/context`, and `GET /api/v1/domains/{domain}/summary` plus the **Domains** navigation tab and `DomainsPage` with `AbortController`/sequence-guarded switching and explicit `Deterministic Fact` vs `AI-Inferred` separation.
 - **Documentation:** Created [PHASE_6C_DOMAIN_INTELLIGENCE.md](PHASE_6C_DOMAIN_INTELLIGENCE.md), [PHASE_6C_INDEPENDENT_AUDIT.md](PHASE_6C_INDEPENDENT_AUDIT.md), [PHASE_6C_1_REMEDIATION.md](PHASE_6C_1_REMEDIATION.md), [PHASE_6C_2_INDEPENDENT_AUDIT.md](PHASE_6C_2_INDEPENDENT_AUDIT.md), [PHASE_6C_3_REMEDIATION.md](PHASE_6C_3_REMEDIATION.md), and [PHASE_6C_4_FINAL_ACCEPTANCE_AUDIT.md](PHASE_6C_4_FINAL_ACCEPTANCE_AUDIT.md).
 
-### Phase 6D.0 (Intelligent Planning & Prioritization — Design Only)
-- **Design Deliverables:** Created [PHASE_6D_ARCHITECTURE.md](PHASE_6D_ARCHITECTURE.md), [PHASE_6D_DATA_MODEL.md](PHASE_6D_DATA_MODEL.md), [PHASE_6D_API_DESIGN.md](PHASE_6D_API_DESIGN.md), [PHASE_6D_PLANNING_ALGORITHM.md](PHASE_6D_PLANNING_ALGORITHM.md), [PHASE_6D_EVALUATION_PLAN.md](PHASE_6D_EVALUATION_PLAN.md), [PHASE_6D_IMPLEMENTATION_PLAN.md](PHASE_6D_IMPLEMENTATION_PLAN.md), plus `ADR-013` and `ADR-014` in [DECISIONS_LOG.md](DECISIONS_LOG.md).
-- **Strict Scope:** Design only; no application code, migrations, API routes, or frontend components were modified.
+### Phase 6D.0 & 6D.1 (Intelligent Planning Foundation & Deterministic Scheduling)
+- **Design Deliverables:** [PHASE_6D_ARCHITECTURE.md](PHASE_6D_ARCHITECTURE.md), [PHASE_6D_DATA_MODEL.md](PHASE_6D_DATA_MODEL.md), [PHASE_6D_API_DESIGN.md](PHASE_6D_API_DESIGN.md), [PHASE_6D_PLANNING_ALGORITHM.md](PHASE_6D_PLANNING_ALGORITHM.md), [PHASE_6D_EVALUATION_PLAN.md](PHASE_6D_EVALUATION_PLAN.md), [PHASE_6D_IMPLEMENTATION_PLAN.md](PHASE_6D_IMPLEMENTATION_PLAN.md), plus `ADR-013`–`ADR-015` in [DECISIONS_LOG.md](DECISIONS_LOG.md).
+- **Schema & Core (`0011_phase6d_planning` + `0012_phase6d1_1_remediation`):** Extended `tasks` (`milestone_id`, `estimated_effort_hours`, `is_hard_deadline`, `parallel_prep_allowed`, `task_role`, `uq_tasks_id_user`, PG milestone-goal integrity triggers), added `task_goal_links`, `planning_capacity_settings`, `planning_plans`, and `planning_plan_items`. Implemented `schemas/planning.py`, `planning_context.py` (complete canonical `source_state_hash`), `planning_scoring.py` (`task_role == 'preparatory'` guard), and `planning_scheduler.py` (priority-tier scheduling preventing priority inversion).
+- **Documentation:** Created [PHASE_6D_1_IMPLEMENTATION.md](PHASE_6D_1_IMPLEMENTATION.md), [PHASE_6D_1_INDEPENDENT_AUDIT.md](PHASE_6D_1_INDEPENDENT_AUDIT.md), and [PHASE_6D_1_1_REMEDIATION.md](PHASE_6D_1_1_REMEDIATION.md).
 
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 97 passed, 2 skipped (opt-in live Gemini tests) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 34 passed against live PostgreSQL 16 (`paios_test`) |
+| Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 107 passed, 2 skipped (opt-in live Gemini tests) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 38 passed against live PostgreSQL 16 (`paios_test`) |
 | Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -q` (in `backend/`) | **Passed** — 11 passed, 1 skipped (opt-in live Gemini curation eval) |
 | Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests/backend ../tests/integration ../tests/evaluation` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 76 source files |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 80 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
 | Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 18 passed (`App.test.tsx`, `MemoryPage.test.tsx`, `PersonalContextPage.test.tsx`, `GoalsPage.test.tsx`, `DomainsPage.test.tsx`) |
 | Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-B-WhIAKX.js` in 1.20s |
@@ -109,4 +110,4 @@
 
 ## Recommended Next Step
 
-Review and approve **Phase 6D.0** design documents (`docs/PHASE_6D_*.md`) before starting Phase 6D.1 implementation.
+Review and accept **Phase 6D.1.1** (`docs/PHASE_6D_1_1_REMEDIATION.md`) before starting Phase 6D.2 (Advisory, Lifecycle, & Planning APIs).
