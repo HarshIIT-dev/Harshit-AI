@@ -15,7 +15,7 @@ PlanningHorizon = Literal["daily", "weekly", "goal", "domain", "cross_domain"]
 PlanBucket = Literal["must_do", "should_do", "optional", "deferred", "blocked"]
 TaskRole = Literal["milestone_execution", "preparatory"]
 PlanStatus = Literal[
-    "DRAFT", "READY_FOR_REVIEW", "APPROVED", "REJECTED", "SUPERSEDED", "EXPIRED"
+    "DRAFT", "READY_FOR_REVIEW", "APPROVED", "REJECTED", "SUPERSEDED", "EXPIRED", "STALE"
 ]
 
 
@@ -196,3 +196,101 @@ class DeterministicPlanResult(StrictPlanningModel):
     neglected_goals: list[NeglectedGoalSummary] = Field(default_factory=list)
     missing_information: list[MissingInformationEntry] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class CapacitySettingsUpdateRequest(CapacitySettingsInput):
+    """Optimistic-concurrency update payload for user capacity settings."""
+
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class PlanningProposalGenerateRequest(StrictPlanningModel):
+    """Request to generate and persist a deterministic planning proposal."""
+
+    horizon: PlanningHorizon = "daily"
+    start_date: date
+    end_date: date | None = None
+    scope_domain: Literal["career", "learning", "projects", "personal"] | None = None
+    scope_goal_id: uuid.UUID | None = None
+    expires_in_hours: int = Field(default=24, ge=1, le=168)
+
+
+class PlanningProposalAdjustRequest(StrictPlanningModel):
+    """Bounded manual review adjustment on a READY_FOR_REVIEW proposal."""
+
+    expected_version: int = Field(ge=1)
+    item_id: uuid.UUID
+    action: Literal["move_date", "exclude"]
+    target_date: date | None = None
+    reason: str = Field(default="", max_length=300)
+
+
+class PlanningProposalDecisionRequest(StrictPlanningModel):
+    """Explicit human approval or rejection request with optimistic version."""
+
+    expected_version: int = Field(ge=1)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class PlanningProposalItemResponse(StrictPlanningModel):
+    """Serialized persisted plan item preserving historical task_title & explanations."""
+
+    id: uuid.UUID
+    task_id: uuid.UUID | None = None
+    task_title: str
+    milestone_id: uuid.UUID | None = None
+    goal_id: uuid.UUID | None = None
+    domain: DomainName
+    scheduled_date: date | None = None
+    bucket: PlanBucket
+    rank_position: int
+    priority_score: float
+    estimated_hours: float | None = None
+    is_user_pinned: bool = False
+    score_breakdown: dict[str, Any]
+    explanation: dict[str, Any]
+    blocker_reasons: list[str] = Field(default_factory=list)
+
+
+class PlanningProposalResponse(StrictPlanningModel):
+    """Full persistent planning proposal snapshot with freshness and provenance."""
+
+    id: uuid.UUID
+    user_id: uuid.UUID
+    horizon: PlanningHorizon
+    scope_domain: Literal["career", "learning", "projects", "personal"] | None = None
+    scope_goal_id: uuid.UUID | None = None
+    start_date: date
+    end_date: date
+    status: PlanStatus
+    plan_version: int
+    supersedes_plan_id: uuid.UUID | None = None
+    source_state_hash: str
+    scoring_model_version: str
+    is_stale: bool = False
+    is_expired: bool = False
+    freshness_reason: str | None = None
+    capacity_snapshot: dict[str, Any] = Field(default_factory=dict)
+    capacity_summary: dict[str, Any] = Field(default_factory=dict)
+    cross_domain_summary: dict[str, Any] = Field(default_factory=dict)
+    missing_information: list[dict[str, Any]] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    approval_note: str | None = None
+    rejection_reason: str | None = None
+    stale_reason: str | None = None
+    decision_by_user_id: uuid.UUID | None = None
+    expires_at: datetime
+    approved_at: datetime | None = None
+    rejected_at: datetime | None = None
+    stale_at: datetime | None = None
+    superseded_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    items: list[PlanningProposalItemResponse] = Field(default_factory=list)
+
+
+class PlanningProposalListResponse(StrictPlanningModel):
+    """Paginated owner-scoped list of planning proposals."""
+
+    items: list[PlanningProposalResponse]
+    total: int

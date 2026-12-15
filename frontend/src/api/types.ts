@@ -738,3 +738,104 @@ export interface MilestoneDependencyGraph {
   topological_order: string[];
   has_cycle: boolean;
 }
+
+export type PlanningHorizon = "daily" | "weekly" | "goal" | "domain" | "cross_domain";
+export type PlanStatus =
+  | "DRAFT"
+  | "READY_FOR_REVIEW"
+  | "APPROVED"
+  | "REJECTED"
+  | "SUPERSEDED"
+  | "EXPIRED"
+  | "STALE";
+export type PlanBucket = "must_do" | "should_do" | "optional" | "deferred" | "blocked";
+
+export interface PlanningCapacityState {
+  capacity_configured: boolean;
+  timezone: string;
+  weekday_capacity_hours: number | null;
+  weekend_capacity_hours: number | null;
+  weekly_capacity_hours: number | null;
+  buffer_ratio: number;
+  max_domain_share_ratio: number;
+  existing_commitments_hours_per_day: Record<string, number>;
+  day_off_dates: string[];
+  version: number | null;
+}
+
+export interface PlanningProposalItem {
+  id: string;
+  task_id: string | null;
+  task_title: string;
+  milestone_id: string | null;
+  goal_id: string | null;
+  domain: string;
+  scheduled_date: string | null;
+  bucket: PlanBucket;
+  rank_position: number;
+  priority_score: number;
+  estimated_hours: number | null;
+  is_user_pinned: boolean;
+  score_breakdown: Record<string, unknown>;
+  explanation: {
+    top_factors?: string[];
+    deadline_and_dependency_note?: string;
+    comparison_note?: string;
+    postponement_impact?: string;
+    assumptions?: string[];
+  };
+  blocker_reasons: string[];
+}
+
+export interface PlanningProposal {
+  id: string;
+  user_id: string;
+  horizon: PlanningHorizon;
+  scope_domain: PrimaryDomain | null;
+  scope_goal_id: string | null;
+  start_date: string;
+  end_date: string;
+  status: PlanStatus;
+  plan_version: number;
+  supersedes_plan_id: string | null;
+  source_state_hash: string;
+  scoring_model_version: string;
+  is_stale: boolean;
+  is_expired: boolean;
+  freshness_reason: string | null;
+  capacity_snapshot: Record<string, unknown>;
+  capacity_summary: {
+    capacity_configured?: boolean;
+    total_net_available_hours?: number | null;
+    total_scheduled_hours?: number;
+    total_remaining_hours?: number | null;
+    overcommitted?: boolean;
+    overcommitment_hours?: number;
+    daily_windows?: Array<{
+      plan_date: string;
+      is_day_off: boolean;
+      net_available_hours: number | null;
+      scheduled_hours: number;
+      remaining_hours: number | null;
+    }>;
+  };
+  cross_domain_summary: Record<string, unknown>;
+  missing_information: Array<{ code: string; title: string; reason: string }>;
+  metadata: Record<string, unknown>;
+  approval_note: string | null;
+  rejection_reason: string | null;
+  stale_reason: string | null;
+  expires_at: string;
+  approved_at: string | null;
+  rejected_at: string | null;
+  stale_at: string | null;
+  superseded_at: string | null;
+  created_at: string;
+  updated_at: string;
+  items: PlanningProposalItem[];
+}
+
+export interface PlanningProposalListResponse {
+  items: PlanningProposal[];
+  total: number;
+}

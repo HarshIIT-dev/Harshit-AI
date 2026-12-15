@@ -73,3 +73,7 @@
 ## ADR-017 — Deferrable Constraint Triggers with `FOR SHARE` Locking for Task-Goal-Milestone Cascades (Phase 6D.1.2)
 **Decision:** Enforce the canonical task-milestone-goal invariant (`ms.goal_id IN {task.goal_id, project.goal_id, task_goal_links.goal_id}`) via `DEFERRABLE INITIALLY DEFERRED` `CONSTRAINT TRIGGER`s across `tasks`, `task_goal_links`, and `projects`, using `FOR SHARE` row locks inside `validate_task_milestone_invariant()` (`0013_phase6d1_2_cascade`).
 **Reason:** Validates the final committed state after `ON DELETE SET NULL` and `ON DELETE CASCADE` complete (allowing `DELETE FROM goals` cleanly) while preventing concurrent MVCC anomalies from committing inconsistent task-project-milestone states.
+
+## ADR-018 — Planning Lifecycle Immutability Triggers & Isolated Stale/Expiry Persistence (Phase 6D.2)
+**Decision:** Enforce `planning_plans` / `planning_plan_items` historical immutability via PostgreSQL triggers (`0014_phase6d2_lifecycle`) allowing only `APPROVED -> SUPERSEDED`, persist `EXPIRED` and `STALE` states in an isolated `session_factory` transaction after caller rollback, and keep planning approvals strictly separate from Phase 3A `ApprovalRequest` execution records.
+**Reason:** Prevents ORM, bulk, or raw SQL tampering with historical approved plans, avoids uncommitted-state leaks on `409` rollbacks, and guarantees plan approval never authorizes task execution.

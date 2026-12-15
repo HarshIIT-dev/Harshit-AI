@@ -28,6 +28,10 @@ import type {
   PaginatedResponse,
   PersonalContextSnapshot,
   Plan,
+  PlanningCapacityState,
+  PlanningHorizon,
+  PlanningProposal,
+  PlanningProposalListResponse,
   PrimaryDomain,
   Priority,
   Project,
@@ -548,4 +552,74 @@ export const api = {
       { signal },
     );
   },
+
+  getPlanningCapacity: (signal?: AbortSignal) =>
+    request<PlanningCapacityState>("/api/v1/planning/capacity", { signal }),
+
+  updatePlanningCapacity: (payload: {
+    weekday_capacity_hours?: number | null;
+    weekend_capacity_hours?: number | null;
+    buffer_ratio?: number;
+    max_domain_share_ratio?: number;
+    expected_version?: number | null;
+  }) =>
+    request<PlanningCapacityState>("/api/v1/planning/capacity", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  generatePlanningProposal: (payload: {
+    horizon: PlanningHorizon;
+    start_date: string;
+    end_date?: string | null;
+    scope_domain?: PrimaryDomain | null;
+  }) =>
+    request<PlanningProposal>("/api/v1/planning/proposals", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listPlanningProposals: (signal?: AbortSignal) =>
+    request<PlanningProposalListResponse>("/api/v1/planning/proposals", { signal }),
+
+  getPlanningProposal: (proposalId: string, signal?: AbortSignal) =>
+    request<PlanningProposal>(`/api/v1/planning/proposals/${proposalId}`, { signal }),
+
+  refreshPlanningProposal: (proposalId: string) =>
+    request<PlanningProposal>(`/api/v1/planning/proposals/${proposalId}/refresh`, {
+      method: "POST",
+    }),
+
+  adjustPlanningProposal: (
+    proposalId: string,
+    payload: {
+      expected_version: number;
+      item_id: string;
+      action: "move_date" | "exclude";
+      target_date?: string | null;
+      reason?: string;
+    },
+  ) =>
+    request<PlanningProposal>(`/api/v1/planning/proposals/${proposalId}/adjust`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  approvePlanningProposal: (
+    proposalId: string,
+    payload: { expected_version: number; note?: string | null },
+  ) =>
+    request<PlanningProposal>(`/api/v1/planning/proposals/${proposalId}/approve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  rejectPlanningProposal: (
+    proposalId: string,
+    payload: { expected_version: number; note?: string | null },
+  ) =>
+    request<PlanningProposal>(`/api/v1/planning/proposals/${proposalId}/reject`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

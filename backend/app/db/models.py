@@ -1280,6 +1280,12 @@ class PlanningPlan(Base):
         Uuid(as_uuid=True), ForeignKey("planning_plans.id", ondelete="SET NULL"), nullable=True
     )
     source_state_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    scoring_model_version: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="6d.1.v1", server_default="6d.1.v1"
+    )
+    capacity_snapshot_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
     capacity_summary_json: Mapped[dict[str, Any]] = mapped_column(
         JSONType, nullable=False, default=dict
     )
@@ -1290,11 +1296,18 @@ class PlanningPlan(Base):
     missing_information_json: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONType, nullable=False, default=list
     )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
     approval_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stale_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decision_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stale_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -1326,7 +1339,7 @@ class PlanningPlan(Base):
         ),
         CheckConstraint(
             "status IN ('DRAFT', 'READY_FOR_REVIEW', 'APPROVED', 'REJECTED', "
-            "'SUPERSEDED', 'EXPIRED')",
+            "'SUPERSEDED', 'EXPIRED', 'STALE')",
             name="planning_plan_status",
         ),
         CheckConstraint("end_date >= start_date", name="planning_plan_date_order"),
@@ -1344,6 +1357,9 @@ class PlanningPlanItem(Base):
     plan_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     task_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    task_title: Mapped[str] = mapped_column(
+        String(240), nullable=False, default="", server_default=""
+    )
     milestone_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     goal_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     domain: Mapped[str] = mapped_column(String(32), nullable=False)
