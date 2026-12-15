@@ -69,3 +69,7 @@
 ## ADR-016 — Priority-Tier Scheduling, `task_role` Preparatory Guard, & DB Milestone-Goal Triggers (Phase 6D.1.1)
 **Decision:** Schedule tasks by priority tier (`must_do` -> `should_do` -> `optional`) with soft domain balancing confined within `should_do`/`optional` tiers, add `tasks.task_role` (`'milestone_execution'` | `'preparatory'`) required alongside `parallel_prep_allowed=True` to bypass open prerequisites, and enforce task-milestone goal consistency via PostgreSQL triggers (`0012_phase6d1_1_remediation`).
 **Reason:** Prevents lower-priority tasks from displacing `must_do` work under soft domain balancing, stops execution tasks from bypassing dependencies via a single boolean, and enforces cross-goal milestone integrity even under direct ORM/bulk/raw SQL writes.
+
+## ADR-017 — Deferrable Constraint Triggers with `FOR SHARE` Locking for Task-Goal-Milestone Cascades (Phase 6D.1.2)
+**Decision:** Enforce the canonical task-milestone-goal invariant (`ms.goal_id IN {task.goal_id, project.goal_id, task_goal_links.goal_id}`) via `DEFERRABLE INITIALLY DEFERRED` `CONSTRAINT TRIGGER`s across `tasks`, `task_goal_links`, and `projects`, using `FOR SHARE` row locks inside `validate_task_milestone_invariant()` (`0013_phase6d1_2_cascade`).
+**Reason:** Validates the final committed state after `ON DELETE SET NULL` and `ON DELETE CASCADE` complete (allowing `DELETE FROM goals` cleanly) while preventing concurrent MVCC anomalies from committing inconsistent task-project-milestone states.

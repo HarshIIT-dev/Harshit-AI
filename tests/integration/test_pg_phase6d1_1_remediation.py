@@ -85,25 +85,25 @@ def test_pg_phase6d11_db_enforces_milestone_goal_integrity_all_paths(pg_clean_db
         db.add(t_valid)
         db.commit()
 
-        # 1. ORM insert with cross-goal milestone rejected
+        # 1. ORM insert with cross-goal milestone rejected at commit
         db.add(Task(user_id=u.id, goal_id=g1.id, milestone_id=m2.id, title="Bad ORM"))
         with pytest.raises(IntegrityError):
-            db.flush()
+            db.commit()
         db.rollback()
 
-        # 2. SQLAlchemy bulk update to cross-goal milestone rejected
+        # 2. SQLAlchemy bulk update to cross-goal milestone rejected at commit
         with pytest.raises(IntegrityError):
             db.execute(update(Task).where(Task.id == t_valid.id).values(milestone_id=m2.id))
-            db.flush()
+            db.commit()
         db.rollback()
 
-        # 3. Raw SQL update to cross-goal milestone rejected
+        # 3. Raw SQL update to cross-goal milestone rejected at commit
         with pytest.raises(IntegrityError):
             db.execute(
                 text("UPDATE tasks SET milestone_id = :mid WHERE id = :tid"),
                 {"mid": m2.id, "tid": t_valid.id},
             )
-            db.flush()
+            db.commit()
         db.rollback()
 
         # 4. Secondary task_goal_link allows linking m2; deleting it is blocked while m2 is set
@@ -118,7 +118,7 @@ def test_pg_phase6d11_db_enforces_milestone_goal_integrity_all_paths(pg_clean_db
 
         with pytest.raises(IntegrityError):
             db.execute(text("DELETE FROM task_goal_links WHERE id = :lid"), {"lid": lnk.id})
-            db.flush()
+            db.commit()
         db.rollback()
 
         # 5. Priority inversion regression on PG 16
