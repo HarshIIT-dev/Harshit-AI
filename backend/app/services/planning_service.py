@@ -672,7 +672,8 @@ def approve_planning_proposal(
     )
     if db.bind is not None and db.bind.dialect.name == "postgresql":
         prior_stmt = prior_stmt.with_for_update()
-    for prior in db.scalars(prior_stmt).all():
+    priors = list(db.scalars(prior_stmt).all())
+    for prior in priors:
         validate_plan_transition(prior.status, "SUPERSEDED")
         prior.status = "SUPERSEDED"
         prior.superseded_at = now
@@ -685,6 +686,10 @@ def approve_planning_proposal(
             entity_id=prior.id,
             metadata={"superseded_by": str(plan.id)},
         )
+    if priors:
+        # Flush SUPERSEDED before staging APPROVED so SQLAlchemy's PK-ordered
+        # unit-of-work flush cannot violate uq_planning_plans_one_approved_per_scope.
+        db.flush()
 
     plan.status = "APPROVED"
     plan.approved_at = now

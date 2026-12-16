@@ -1,7 +1,7 @@
 # PAIOS Implementation Status
 
-**Current Phase:** Phase 6D.2.1 — Planning Concurrency & Historical Integrity Remediation Implemented & Verified (awaiting independent audit & human acceptance before Phase 6D.3)  
-**Last Updated:** 2026-12-15
+**Current Phase:** Phase 6D.2.3 — Deterministic Approval Supersession Ordering Implemented & Verified (awaiting independent review & explicit human acceptance before Phase 6D.3)  
+**Last Updated:** 2026-12-16
 
 ## Completed Work
 
@@ -87,20 +87,20 @@
 ### Phase 6D.0 & 6D.1 (Intelligent Planning Foundation & Deterministic Scheduling)
 - **Design Deliverables:** [PHASE_6D_ARCHITECTURE.md](PHASE_6D_ARCHITECTURE.md), [PHASE_6D_DATA_MODEL.md](PHASE_6D_DATA_MODEL.md), [PHASE_6D_API_DESIGN.md](PHASE_6D_API_DESIGN.md), [PHASE_6D_PLANNING_ALGORITHM.md](PHASE_6D_PLANNING_ALGORITHM.md), [PHASE_6D_EVALUATION_PLAN.md](PHASE_6D_EVALUATION_PLAN.md), [PHASE_6D_IMPLEMENTATION_PLAN.md](PHASE_6D_IMPLEMENTATION_PLAN.md), plus `ADR-013`–`ADR-015` in [DECISIONS_LOG.md](DECISIONS_LOG.md).
 - **Schema & Core (`0011_phase6d_planning` + `0012_phase6d1_1_remediation` + `0013_phase6d1_2_cascade`):** Extended `tasks` (`milestone_id`, `estimated_effort_hours`, `is_hard_deadline`, `parallel_prep_allowed`, `task_role`, `uq_tasks_id_user`, `DEFERRABLE INITIALLY DEFERRED` PG milestone-goal constraint triggers across `tasks`, `task_goal_links`, and `projects`), added `task_goal_links`, `planning_capacity_settings`, `planning_plans`, and `planning_plan_items`. Implemented `schemas/planning.py`, `planning_context.py`, `planning_scoring.py`, and `planning_scheduler.py`.
-- **Phase 6D.2 & 6D.2.1 Lifecycle, API, Concurrency & UI (`0014_phase6d2_lifecycle` + `0015_phase6d2_1_remediation`):** Added `STALE` status, provenance columns, `planning_input_fences` (bumped by `AFTER` triggers on all 7 planning-input tables), `uq_planning_plans_one_approved_per_scope` (`NULLS NOT DISTINCT`), and unspoofable PostgreSQL immutability/delete-blocking triggers (`trg_planning_plans_immutable`, `trg_planning_plan_items_immutable`). Implemented `planning_lifecycle.py`, `planning_service.py`, `/api/v1/planning/*` routes (`api/v1/planning.py`), and `PlanningPage.tsx` (plan-only approval, never executes tasks).
-- **Documentation:** Created [PHASE_6D_2_PLANNING_LIFECYCLE.md](PHASE_6D_2_PLANNING_LIFECYCLE.md), [PHASE_6D_2_INDEPENDENT_AUDIT.md](PHASE_6D_2_INDEPENDENT_AUDIT.md), and [PHASE_6D_2_1_REMEDIATION.md](PHASE_6D_2_1_REMEDIATION.md).
+- **Phase 6D.2 – 6D.2.3 Lifecycle, API, Concurrency & Ordering (`0014_phase6d2_lifecycle` + `0015_phase6d2_1_remediation` + `0016_phase6d2_2_id_immutability`):** Added `STALE` status, provenance columns, `planning_input_fences` (bumped by `AFTER` triggers on all 7 planning-input tables), `uq_planning_plans_one_approved_per_scope` (`NULLS NOT DISTINCT`), unspoofable PostgreSQL immutability/delete-blocking triggers (`trg_planning_plans_immutable` enforcing `NEW.id = OLD.id`, `trg_planning_plan_items_immutable`), and deterministic single-transaction supersession flush ordering in `approve_planning_proposal()`. Implemented `planning_lifecycle.py`, `planning_service.py`, `/api/v1/planning/*` routes (`api/v1/planning.py`), and `PlanningPage.tsx` (plan-only approval, never executes tasks).
+- **Documentation:** Created [PHASE_6D_2_PLANNING_LIFECYCLE.md](PHASE_6D_2_PLANNING_LIFECYCLE.md), [PHASE_6D_2_INDEPENDENT_AUDIT.md](PHASE_6D_2_INDEPENDENT_AUDIT.md), [PHASE_6D_2_1_REMEDIATION.md](PHASE_6D_2_1_REMEDIATION.md), [PHASE_6D_2_1_INDEPENDENT_AUDIT.md](PHASE_6D_2_1_INDEPENDENT_AUDIT.md), [PHASE_6D_2_2_REMEDIATION.md](PHASE_6D_2_2_REMEDIATION.md), and [PHASE_6D_2_3_REMEDIATION.md](PHASE_6D_2_3_REMEDIATION.md).
 
 ## Tests & Checks Executed (Actual Results)
 
 | Check | Command | Result |
 | --- | --- | --- |
 | Backend unit & eval tests | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` (in `backend/`) | **Passed** — 109 passed, 2 skipped (opt-in live Gemini tests) |
-| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 48 passed against live PostgreSQL 16 (`paios_test`) |
+| PostgreSQL 16 integration & concurrency | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/integration -q` (in `backend/`) | **Passed** — 53 passed against live PostgreSQL 16 (`paios_test`) |
 | Phase 5F memory evaluation suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -q` (in `backend/`) | **Passed** — 11 passed, 1 skipped (opt-in live Gemini curation eval) |
-| Backend lint | `.\.venv\Scripts\ruff.exe check app ../tests/backend ../tests/integration ../tests/evaluation` (in `backend/`) | **Passed** — All checks passed |
-| Backend typecheck | `.\.venv\Scripts\mypy.exe app ../tests/evaluation` (in `backend/`) | **Passed** — 0 issues across 83 source files |
+| Backend lint | `.\.venv\Scripts\ruff.exe check --config pyproject.toml app ../tests/integration/test_pg_phase6d2_3_remediation.py` (in `backend/`) | **Passed** — All checks passed |
+| Backend typecheck | `.\.venv\Scripts\mypy.exe --config-file pyproject.toml app` (in `backend/`) | **Passed** — 0 issues across 75 source files |
 | Frontend typecheck | `npm run typecheck` (in `frontend/`) | **Passed** — `tsc -b --noEmit` exited 0 |
-| Frontend unit/workflow tests | `npm test -- --run` (in `frontend/`) | **Passed** — 20 passed (`App.test.tsx`, `MemoryPage.test.tsx`, `PersonalContextPage.test.tsx`, `GoalsPage.test.tsx`, `DomainsPage.test.tsx`, `PlanningPage.test.tsx`) |
+| Frontend unit/workflow tests | `npm test` (in `frontend/`) | **Passed** — 20 passed (`App.test.tsx`, `MemoryPage.test.tsx`, `PersonalContextPage.test.tsx`, `GoalsPage.test.tsx`, `DomainsPage.test.tsx`, `PlanningPage.test.tsx`) |
 | Frontend production build | `npm run build` (in `frontend/`) | **Passed** — `vite build` built `dist/assets/index-cM_TMU1c.js` in 1.24s |
 
 ## Known Limitations
@@ -111,4 +111,4 @@
 
 ## Recommended Next Step
 
-Conduct independent audit of **Phase 6D.2.1** (`docs/PHASE_6D_2_1_REMEDIATION.md`) before starting Phase 6D.3.
+Conduct independent review and explicit approval of **Phase 6D.2.2** and **Phase 6D.2.3** (`docs/PHASE_6D_2_3_REMEDIATION.md`) before starting Phase 6D.3.

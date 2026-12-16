@@ -64,3 +64,11 @@
 | Full backend suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/backend -q` | `109 passed, 2 skipped` (opt-in live Gemini) in `2m17s` | `0` |
 | Memory eval suite | `.\.venv\Scripts\python.exe -m pytest -c pyproject.toml ../tests/evaluation/memory -q` | `11 passed, 1 skipped` (opt-in live Gemini) in `57s` | `0` |
 | Frontend checks | `npm run typecheck; npm test -- --run; npm run build` | `tsc` clean; `6 files / 20 passed` (`4.23s`); `vite build` `dist/assets/index-cM_TMU1c.js` (`1.24s`) | `0` |
+
+---
+
+## 6. Post-Audit Hardening Updates (Phases 6D.2.1 – 6D.2.3)
+
+- **Phase 6D.2.1 (`0015_phase6d2_1_remediation`):** Added `planning_input_fences` + `AFTER` triggers on all 7 planning-input tables, `uq_planning_plans_one_approved_per_scope` (`NULLS NOT DISTINCT`), and unspoofable historical immutability triggers (`trg_planning_plans_immutable`, `trg_planning_plan_items_immutable`). See [PHASE_6D_2_1_REMEDIATION.md](PHASE_6D_2_1_REMEDIATION.md) and [PHASE_6D_2_1_INDEPENDENT_AUDIT.md](PHASE_6D_2_1_INDEPENDENT_AUDIT.md).
+- **Phase 6D.2.2 (`0016_phase6d2_2_id_immutability`):** Added `NEW.id = OLD.id` to `enforce_planning_plan_immutability()` during `APPROVED -> SUPERSEDED` (`6D21-OBS-01`). See [PHASE_6D_2_2_REMEDIATION.md](PHASE_6D_2_2_REMEDIATION.md).
+- **Phase 6D.2.3 (`planning_service.py`):** Added an explicit `db.flush()` after marking prior `APPROVED` plans `SUPERSEDED` (only when `priors` is non-empty) and before staging the replacement plan `APPROVED`, preventing SQLAlchemy PK-ordered UOW flushes from violating `uq_planning_plans_one_approved_per_scope` when `replacement.id < prior.id`. Verified with 53/53 PG16 integration tests (`test_pg_phase6d2_3_remediation.py`). See [PHASE_6D_2_3_REMEDIATION.md](PHASE_6D_2_3_REMEDIATION.md).
