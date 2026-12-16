@@ -1,6 +1,6 @@
 # PAIOS — Phase 6D.3: Integration Architecture
 
-**Status:** Design Only
+**Status:** Design Only (Remediated)
 
 ---
 
@@ -8,9 +8,9 @@
 
 | Layer | File & Verified Symbols | Constraint / Guarantee Reused |
 | --- | --- | --- |
-| **Planning Lifecycle** | `backend/app/services/planning_service.py`: `_lock_input_fence()`, `refresh_planning_proposal_freshness()`, `PlanningPlan`, `PlanningPlanItem` | `APPROVED` plans are immutable (trigger `trg_planning_plans_immutable`), unique per scope (`uq_planning_plans_one_approved_per_scope`), and serialized against source edits via `planning_input_fences`. |
+| **Planning Lifecycle** | `backend/app/services/planning_service.py`: `_lock_input_fence()`, `refresh_planning_proposal_freshness()`, `PlanningPlan`, `PlanningPlanItem` | `APPROVED` plans are immutable (`trg_planning_plans_immutable`), unique per scope (`uq_planning_plans_one_approved_per_scope`), and serialized against source edits via `planning_input_fences`. |
 | **Planning Context** | `backend/app/services/planning_context.py`: `build_planning_context()` | Deterministic `source_state_hash` over live `Task`, `Goal`, `GoalMilestone`, `GoalMilestoneDependency`, `Project`, and `PlanningCapacitySettings`. |
-| **Goal Intelligence** | `backend/app/services/goal_intelligence.py`: `submit_milestone_evidence()`, `update_milestone_status()`; `goal_progress.py`: `compute_goal_progress()`, `compute_goal_health()` | Milestones require `evidence_status` + dependency completion; `lock_goal_for_mutation()` + `advance_goal_version()` protect concurrent goal updates. |
+| **Goal Intelligence** | `backend/app/services/goal_intelligence.py`: `submit_milestone_evidence()`, `update_milestone_status()`; `goal_progress.py`: `validate_dependency_dag()`, `compute_goal_progress()`, `compute_goal_health()` | Milestones require `evidence_status` + dependency completion; `lock_goal_for_mutation()` + `advance_goal_version()` protect concurrent goal updates. |
 | **Workflow State Machine** | `backend/app/orchestration/state_machine.py`: `WorkflowState`, `ALLOWED_TRANSITIONS`, `TERMINAL_STATES`, `transition_workflow()` | Optimistic `state_version` CAS + immutable `WorkflowEvent` log. |
 | **Policy & Validation** | `backend/app/orchestration/plan_validator.py`: `TOOL_MANIFESTS`, `REGISTERED_MOCK_TOOLS`, `validate_proposed_plan()`; `policy.py`: `evaluate_step_policy()`, `compute_step_payload_hash()`, `validate_approval_for_step()` | Deterministic `ALLOW` (`A0`/`A1`), `REQUIRE_APPROVAL` (`A2`), `DENY` (`A3` / manifest mismatch). |
 | **Approval Ledger** | `backend/app/orchestration/approvals.py`: `ApprovalStatus`, `resolve_approval()`, `revoke_approval()`, `verify_and_consume_approval()` | Atomic `UPDATE ... WHERE status = ...` single-use consumption (`APPROVED -> CONSUMED`), expiry check, and `payload_hash` verification. |
@@ -19,28 +19,39 @@
 
 ---
 
-## 2. End-to-End Integration Lifecycle
+## 2. Freshness, Lock Lifetime & End-to-End Integration Lifecycle
 
 ```mermaid
 flowchart LR
-    P["PlanningPlan (APPROVED)"] -->|"1. Prepare Batch (lock fence + freshness check)"| B["PlanningExecutionBatch (PREPARED)"]
-    B -->|"2. Map eligible items -> Workflow + Plan + PlanStep"| W["Workflow (PLANNING / WAITING_APPROVAL / READY)"]
-    W -->|"3. Explicit Human Approval (ApprovalRequest)"| A["ApprovalRequest (APPROVED)"]
-    A -->|"4. Pre-exec revalidation (plan still APPROVED & fresh) + Execute"| E["Workflow (RUNNING -> VERIFYING -> SUCCEEDED)"]
-    E -->|"5. Verified ExecutionRecord + VerificationRecord"| R["Reconcile Task & submit_milestone_evidence()"]
+    P["PlanningPlan (APPROVED)"] -->|"Tx1: _lock_input_fence + hash check -> Prepare"| B["Batch (PREPARED -> AWAITING_AUTH or AUTHORIZED)"]
+    B -->|"Tx2: _lock_input_fence + resolve_approval() (A2 only)"| A["ApprovalRequest (APPROVED)"]
+    A -->|"Tx3 (per item): _lock_input_fence + hash check -> CLAIMED"| C["PlanningExecutionItem (CLAIMED)"]
+    C -->|"Tx4: execute_approved_workflow()"| E["VERIFIED / FAILED / OUTCOME_UNCERTAIN"]
+    E -->|"Tx5: idempotent submit_milestone_evidence()"| R["RECONCILED"]
 ```
 
-### Step-by-Step Flow
-1. **Plan Selection & Eligibility Gate:** User selects an `APPROVED` `PlanningPlan` (or specific `PlanningPlanItem`s in `must_do`/`should_do`/`optional` buckets). Backend acquires `_lock_input_fence()`, locks `PlanningPlan`, confirms `status == 'APPROVED'`, `now < expires_at`, and `build_planning_context().source_state_hash == plan.source_state_hash`.
-2. **Item Filtering & Dependency Mapping:**
-   - Items in `blocked` or `deferred` buckets, or tasks missing `estimated_effort_hours` or whose `Task.status` is already `completed`/`cancelled`, are marked `BLOCKED` or `SKIPPED` in `planning_execution_items` with explicit `blocker_reasons`.
-   - Phase 6B `GoalMilestoneDependency` edges and task dependencies are translated into topological execution order across `PlanningExecutionItem`s (and `depends_on` inside each `Workflow`'s `PlanStep`s).
-3. **Workflow Instantiation (`1:1` per eligible `PlanningExecutionItem`):**
-   - Creates a `Workflow` (`goal_id` bound to item's `goal_id`), `Plan`, and `PlanStep`(s) validated by `validate_proposed_plan()`, plus policy evaluation via `evaluate_step_policy()`.
-   - Even for `A0`/`A1` steps, if the user requests an execution approval gate (or for any `A2` step), an `ApprovalRequest` is created in `PENDING` with `action_payload_json` binding the `PlanningPlan` snapshot.
-4. **Execution Authorization:** User resolves `ApprovalRequest` via `resolve_approval()` (`POST /api/v1/workflows/{id}/approvals/{approval_id}/resolve` or batch approval endpoint).
-5. **Pre-Execution Revalidation & Execution:** When user triggers execution (`POST /api/v1/planning/executions/{batch_id}/run` or `/workflows/{id}/execute`), backend re-acquires `_lock_input_fence()`, verifies `PlanningPlan.status == 'APPROVED'` and `source_state_hash` is unchanged, consumes `ApprovalRequest` (`APPROVED -> CONSUMED`), and invokes `execute_approved_workflow()`.
-6. **Verification & Evidence Reconciliation:** Only after `WorkflowState.SUCCEEDED` and all `VerificationRecord.status == 'passed'`, the reconciliation service:
-   - Updates `PlanningExecutionItem.execution_status = 'RECONCILED'`.
-   - Optionally transitions linked `Task.status` if configured by the step's verified outcome.
-   - Calls `submit_milestone_evidence()` with structured references (`workflow_id`, `execution_record_id`, `verification_record_id`), setting `GoalMilestone.evidence_status = 'ready_for_review'` (never bypassing milestone completion criteria).
+### Exact `_lock_input_fence()` Transaction & Lock Lifetime
+1. **Tx1 — Execution Preparation (`prepare-execution`):**
+   - Lock order: `_lock_input_fence(db, user_id)` -> `PlanningPlan FOR UPDATE` -> `PlanningPlanItem`s.
+   - Verifies `PlanningPlan.status == 'APPROVED'`, `now < expires_at`, and `build_planning_context().source_state_hash == plan.source_state_hash`.
+   - Creates `PlanningExecutionBatch`, `PlanningExecutionItem`s, `Workflow`s, `Plan`s, `PlanStep`s, and (for `A2` steps only) `ApprovalRequest`s.
+   - Commits Tx1 and releases the fence lock.
+2. **Tx2 — Execution Authorization (`resolve`, for `A2` items):**
+   - Lock order: `_lock_input_fence(db, user_id)` -> `PlanningPlan FOR UPDATE` -> `PlanningExecutionBatch FOR UPDATE` -> `ApprovalRequest FOR UPDATE`.
+   - Revalidates `PlanningPlan.status == 'APPROVED'` and `source_state_hash` before calling `resolve_approval()`. Commits Tx2.
+   - *(Note: For `A0`/`A1`-only batches, `prepare-execution` transitions `PREPARED -> AUTHORIZED` directly with zero `ApprovalRequest`s, while still requiring explicit user `run()`.)*
+3. **Tx3 — Durable Execution-Start Claim (per item inside `run()`):**
+   - Lock order: `_lock_input_fence(db, user_id)` -> `PlanningPlan FOR UPDATE` -> `PlanningExecutionBatch FOR UPDATE` -> `PlanningExecutionItem FOR UPDATE`.
+   - Revalidates `PlanningPlan.status == 'APPROVED'`, `expires_at`, `source_state_hash == batch.source_state_hash`, upstream item completion, and `ApprovalRequest` validity (`A2`).
+   - Atomically transitions `PlanningExecutionItem.execution_status` from `READY` to **`CLAIMED`** and commits Tx3 **before** invoking any tool! Because the fence lock is held through the `CLAIMED` commit, no concurrent source mutation can slip between freshness validation and the durable execution claim.
+   - **Mid-Batch Staleness:** If the planning source changed after item 1 finished (`VERIFIED`) but before item 2's Tx3 claim, Tx3 detects `source_state_hash != batch.source_state_hash`, cancels unstarted remaining items (`CANCELLED`), revokes pending `ApprovalRequest`s, marks the batch `SUPERSEDED_BLOCKED` (or `PARTIAL_SUCCESS` with remaining items `CANCELLED` if item 1 already `VERIFIED`), and **never** executes item 2 from a stale plan.
+4. **Tx4 — Execution & Verification:** Invokes `execute_approved_workflow()`, transitioning `CLAIMED -> RUNNING -> VERIFIED | FAILED | OUTCOME_UNCERTAIN`.
+5. **Tx5 — Evidence Reconciliation:** Idempotently attaches `VerificationRecord` evidence via `submit_milestone_evidence()`.
+6. **Retry (New Batch + Linked Attempt):** Retrying a `FAILED` item (`resolution_outcome` is `NULL` or `CONFIRMED_NOT_EXECUTED`) creates a **new** `PlanningExecutionBatch` (`retry_of_batch_id`) and **new** `PlanningExecutionItem` (`retried_from_item_id`, `attempt_number + 1`) bound to the **same** `PlanningPlan` (never rebasing onto a changed plan, never mutating historical batch counters, and requiring fresh policy + `A2` approval).
+
+---
+
+## 3. Dependency Semantics (Task Execution vs. Milestone Completion)
+
+- **Task Execution Dependencies (Batch Topological Order):** `PlanningExecutionItem`s are ordered by `GoalMilestoneDependency` prerequisite order and `PlanningPlanItem.rank_position` (validated acyclic via Kahn's algorithm). Before claiming item `i`, all upstream items in the batch must be `VERIFIED` or `RECONCILED`. If an upstream item is `FAILED`, `CANCELLED`, or `OUTCOME_UNCERTAIN`, dependent downstream items are marked `BLOCKED` and not started.
+- **Milestone Completion Dependencies (Phase 6B Rules):** Kept strictly separate. Passing a task workflow does **not** satisfy `GoalMilestone` completion; `update_milestone_status()` remains the sole deterministic gate enforcing `validate_dependency_dag()` and milestone success criteria.

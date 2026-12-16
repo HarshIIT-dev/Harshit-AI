@@ -1,6 +1,6 @@
 # PAIOS — Phase 6D.3: API & Frontend Integration Design
 
-**Status:** Design Only
+**Status:** Design Only (Remediated)
 
 ---
 
@@ -8,29 +8,24 @@
 
 All endpoints require `Depends(get_current_user)`, owner-scoped filtering (`user_id == user.id`), CSRF validation on mutating methods, `extra="forbid"` Pydantic schemas, and unknown-query-parameter rejection (`422`).
 
-| Method & Path | Purpose | Request Schema | Response Schema | Idempotency & State Transition | Expected Errors |
-| --- | --- | --- | --- | --- | --- |
-| `POST /api/v1/planning/proposals/{proposal_id}/prepare-execution` | Validate `APPROVED` plan & create execution batch + workflows | `ExecutionPrepareRequest` (`item_ids: list[UUID] \| None`, `idempotency_key: str`) | `ExecutionBatchResponse` | Idempotent on `(user_id, idempotency_key)`; transitions batch to `PREPARED` / `AWAITING_AUTHORIZATION` | `404` (not found), `409` (not `APPROVED`, stale hash, expired, active batch conflict), `422` (invalid params) |
-| `GET /api/v1/planning/proposals/{proposal_id}/execution-preview` | Dry-run preview of eligible vs blocked items & required approvals (zero writes) | Query: optional `item_ids` | `ExecutionPreviewResponse` | Read-only (`0` DB writes) | `404`, `409` (not `APPROVED`), `422` |
-| `POST /api/v1/planning/executions/{batch_id}/request-authorization` | Create `ApprovalRequest`s for gated/batch workflows | `ExecutionAuthRequest` (`expected_source_hash: str`) | `ExecutionBatchResponse` | Idempotent if pending approvals already exist; `PREPARED -> AWAITING_AUTHORIZATION` | `404`, `409` (stale/superseded/expired), `422` |
-| `POST /api/v1/planning/executions/{batch_id}/approvals/{approval_id}/resolve` | Approve or reject execution `ApprovalRequest` | `ApprovalResolveRequest` (`decision: 'approve' \| 'reject'`, `expected_source_hash: str`, `note: str \| None`) | `ExecutionBatchResponse` | Delegates to `resolve_approval()` + revalidates plan hash; `AWAITING_AUTHORIZATION -> AUTHORIZED` or `CANCELLED` | `404`, `409` (hash mismatch, expired, already resolved, superseded), `422` |
-| `POST /api/v1/planning/executions/{batch_id}/run` | Revalidate plan & run authorized workflows via `execute_approved_workflow()` | `ExecutionRunRequest` (`expected_source_hash: str`) | `ExecutionBatchResponse` | Consumes approvals atomically (`APPROVED -> CONSUMED`); `AUTHORIZED -> RUNNING -> SUCCEEDED \| PARTIAL_SUCCESS \| FAILED` | `404`, `409` (missing/expired approval, stale/superseded plan), `422` |
-| `GET /api/v1/planning/executions/{batch_id}` | Get batch, per-item workflow status, execution & verification records | *(none)* | `ExecutionBatchResponse` | Read-only | `404` |
-| `POST /api/v1/planning/executions/{batch_id}/cancel` | Cancel unstarted/waiting workflows & revoke pending approvals | `ExecutionCancelRequest` (`reason: str \| None`) | `ExecutionBatchResponse` | Safe idempotent cancel on non-terminal items | `404`, `409` (already terminal) |
-| `POST /api/v1/planning/executions/{batch_id}/reconcile` | Reconcile verified (`SUCCEEDED` + `passed`) workflows into milestone evidence | `ExecutionReconcileRequest` (`item_ids: list[UUID] \| None`) | `ExecutionReconcileResponse` | Idempotent via `evidence_submitted` flag; calls `submit_milestone_evidence()` | `404`, `409` (unverified or failed workflow) |
-
-*(Note: Individual workflow status and step verification remain readable through existing `GET /api/v1/workflows/{workflow_id}`, `GET /api/v1/workflows/{workflow_id}/events`, and `GET /api/v1/workflows/{workflow_id}/approvals`.)*
+| Method & Path | Purpose | Authorization & Policy | Idempotency & State Transition | Expected Errors |
+| --- | --- | --- | --- | --- |
+| `POST /api/v1/planning/proposals/{proposal_id}/prepare-execution` | Validate `APPROVED` plan & create batch + workflows | Owner only; `evaluate_step_policy()` per step (`A3`/mismatch -> `BLOCKED`) | Idempotent on `(user_id, idempotency_key)`; `PREPARED -> AWAITING_AUTHORIZATION` (if `A2`) or `AUTHORIZED` (if `A0`/`A1` only) | `404`, `409` (not `APPROVED`, stale hash, expired, active item conflict), `422` |
+| `GET /api/v1/planning/proposals/{proposal_id}/execution-preview` | Dry-run preview of eligible/blocked items & required `A2` approvals | Owner only; read-only | Read-only (`0` DB writes) | `404`, `409` (not `APPROVED`), `422` |
+| `POST /api/v1/planning/executions/{batch_id}/approvals/{approval_id}/resolve` | Approve or reject `A2` `ApprovalRequest` | Owner only; revalidates `source_state_hash` under fence lock + `resolve_approval()` | Idempotent if already resolved with same decision; `AWAITING_AUTHORIZATION -> AUTHORIZED` or `CANCELLED` | `404`, `409` (hash mismatch, expired, superseded), `422` |
+| `POST /api/v1/planning/executions/{batch_id}/run` | Claim & execute eligible `READY` items via `execute_approved_workflow()` | Owner only; explicit user initiation required even for `A0`/`A1` batches | Revalidates fence + hash per item before `CLAIMED`; `AUTHORIZED \| PARTIAL_SUCCESS -> RUNNING -> SUCCEEDED \| PARTIAL_SUCCESS \| FAILED \| SUPERSEDED_BLOCKED` | `404`, `409` (not `AUTHORIZED`, missing `A2` approval, stale/superseded), `422` |
+| `POST /api/v1/planning/executions/{batch_id}/items/{item_id}/retry` | Create a **new** retry batch + linked item (`attempt_number + 1`) for a non-executed `FAILED` item | Owner only; requires `execution_status == 'FAILED'`, `execution_outcome == 'NOT_EXECUTED'`, `retry_eligible == true`, and original `PlanningPlan` still `APPROVED` & fresh; fresh `evaluate_step_policy()` + new `A2` `ApprovalRequest` | Rejects `VERIFIED`, `RECONCILED`, `OUTCOME_UNCERTAIN`, `EXECUTED` (even w/ failed verification), or already-retried items (`409` via `uq_pei_retried_from_item`); never rebases onto a new plan | `404`, `409` (not retry-eligible, already retried, or plan stale/superseded), `422` |
+| `POST /api/v1/planning/executions/{batch_id}/items/{item_id}/resolve-uncertain` | Evidence-gated resolution of `OUTCOME_UNCERTAIN` (`CONFIRMED_NOT_EXECUTED`, `CONFIRMED_EXECUTED`, `STILL_UNKNOWN`) | Owner only; backend validates DB/provider evidence (user ack alone rejected) | `CONFIRMED_NOT_EXECUTED -> FAILED` (retryable); `CONFIRMED_EXECUTED -> VERIFIED` or `FAILED` (never retryable); `STILL_UNKNOWN -> OUTCOME_UNCERTAIN` | `404`, `409` (not `OUTCOME_UNCERTAIN`), `422` (missing evidence) |
+| `GET /api/v1/planning/executions/{batch_id}` | Get batch, item statuses (`CLAIMED`/`OUTCOME_UNCERTAIN`/etc.), workflows, and verification | Owner only | Read-only | `404` |
+| `POST /api/v1/planning/executions/{batch_id}/cancel` | Cancel unstarted items & revoke pending/unconsumed approvals | Owner only | `RUNNING -> CANCELLING` if any `CLAIMED`/`RUNNING`/`OUTCOME_UNCERTAIN` item exists; never cancels in-flight/uncertain/verified items | `404`, `409` (already terminal) |
+| `POST /api/v1/planning/executions/{batch_id}/reconcile` | Reconcile `VERIFIED` items into milestone evidence | Owner only; requires `WorkflowState.SUCCEEDED` + `VerificationRecord.passed` | Idempotent via `evidence_submitted` + `evidence_reference`; `VERIFIED -> RECONCILED` | `404`, `409` (unverified/failed/uncertain) |
 
 ---
 
 ## 2. Frontend Integration (`PlanningPage.tsx` & Workflow UI)
 
-Extend `PlanningPage.tsx` (without removing existing plan-only review/approval) with a clearly separated **Execution Preparation & Tracking** panel visible **only** when `plan.status === "APPROVED"`:
-
-1. **Plan vs. Execution Visual Separation:** Explicit banner: *"Plan Approved (Schedule Only) — Tasks do not run until you prepare and authorize execution."*
-2. **Execution Preview & Readiness Badges:**
-   - **Ready to Execute:** Eligible `must_do`/`should_do`/`optional` items with valid effort & unblocked dependencies.
-   - **Needs Info / Blocked:** Items missing `estimated_effort_hours` or blocked by incomplete milestone dependencies (with deep link to `GoalsPage` / `Tasks`).
-3. **Explicit Execution Authorization Modal (`ConfirmDialog`):** Lists exact items, capabilities/risk classes (`A0`/`A1`/`A2`), and `source_state_hash`, requiring explicit user confirmation to resolve `ApprovalRequest`s.
-4. **Live Batch & Workflow Progress View:** Shows per-item `WorkflowState`, `ExecutionRecord` outcome, `VerificationRecord` pass/fail evidence, and a **"Submit Verified Evidence to Milestone"** action (`ready_for_review`) rather than silently marking goals complete.
-5. **Cancellation & Abort Protection:** All tab/batch switches use `AbortController` to prevent stale responses.
+Extend `PlanningPage.tsx` with a clearly separated **Execution Preparation & Tracking** panel visible **only** when `plan.status === "APPROVED"`:
+1. **Plan vs. Execution Separation Banner:** *"Plan Approved (Schedule Only) — Tasks do not run until you prepare and run execution."*
+2. **Readiness & Policy Badges:** Shows `Ready (A0/A1 Auto-Policy)`, `Requires Approval (A2)`, `Policy Denied (A3/Mismatch)`, `Blocked`, and `Outcome Uncertain (Inspection Required)`.
+3. **Explicit Confirmation Dialogs:** Separate `ConfirmDialog`s for `A2` approval (`source_state_hash` + `payload_hash` summary), `run()` initiation, and `resolve-uncertain`.
+4. **Live Progress & Evidence Reconciliation:** Displays per-item `WorkflowState`, `VerificationRecord` pass/fail, and a **"Submit Verified Evidence to Milestone"** button (`ready_for_review`), never silently completing goals. Uses `AbortController` on all tab/batch switches.
