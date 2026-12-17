@@ -11,7 +11,7 @@
 2. **Deterministic Retry Eligibility:** `retry()` now cannot infer permission from `execution_status == 'FAILED'`; PostgreSQL `ck_pei_retry_safety` makes `retry_eligible = true` impossible unless `execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED'`, and the service checks `execution_status == 'FAILED'`, `execution_outcome == 'NOT_EXECUTED'`, and `retry_eligible is True`.
 3. **Retry Lineage & Competing Attempts:** Added `uq_pei_retried_from_item UNIQUE (retried_from_item_id)` alongside `uq_planning_exec_items_plan_item_attempt` and `uq_planning_exec_items_active_plan_item`, preventing any item from being retried into competing attempts while keeping historical batch counters immutable (`retry_of_batch_id`).
 4. **Cancellation & `OUTCOME_UNCERTAIN`:** `CANCELLING` cannot transition to `CANCELLED` while any item is `CLAIMED`, `RUNNING`, or `OUTCOME_UNCERTAIN`, and resolving an `OUTCOME_UNCERTAIN` item as `CONFIRMED_EXECUTED` (even with failed verification) transitions `CANCELLING` to `PARTIAL_SUCCESS` or `FAILED` rather than `CANCELLED`, preserving execution evidence.
-5. **PostgreSQL 16 Deletion Semantics:** Verified `MATCH SIMPLE` + column-specific `ON DELETE SET NULL (task_id|goal_id|milestone_id)` + `DEFERRABLE INITIALLY DEFERRED` trigger `trg_pei_milestone_goal_consistent` during `DELETE FROM goals` cascades.
+5. **PostgreSQL 16 Deletion Semantics *(Proposed — Execution Pending)*:** `trg_goals_clear_pei_refs` (`BEFORE DELETE ON goals`) + `fk_pei_goal_user` (`ON DELETE SET NULL (goal_id)`) + `fk_pei_milestone_goal_user` (`ON DELETE SET NULL (milestone_id)`) + immediate `ck_pei_milestone_requires_goal` deterministically handle `DELETE FROM goals` cascades (canonical inventory in [PHASE_6D_3_DATA_MODEL.md](PHASE_6D_3_DATA_MODEL.md) §3–4).
 
 ---
 
@@ -42,14 +42,13 @@
 
 ## 4. PostgreSQL Constraints & Transaction Rules
 
-- **Outcome/Retry Safety Constraints:** `ck_pei_retry_safety`, `ck_pei_verified_consistency`, `ck_pei_uncertain_consistency`.
-- **Lineage & Concurrency Constraints:** `uq_pei_retried_from_item UNIQUE (retried_from_item_id)`, `uq_planning_exec_items_plan_item_attempt UNIQUE (planning_plan_item_id, attempt_number)`, `uq_planning_exec_items_active_plan_item` (`WHERE execution_status NOT IN ('CANCELLED', 'FAILED', 'BLOCKED', 'SKIPPED')`).
+- **Outcome/Retry Safety Constraints:** `ck_pei_retry_safety` (`retry_eligible = (execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED')`), `ck_pei_outcome_status_consistency`, `ck_pei_resolution_fields` (`evidence_type`/`proof_ref`), and `trg_pei_state_tuple_guard` (blocks same-status tuple bypasses, `OUTCOME_UNCERTAIN -> FAILED` without `CONFIRMED_NOT_EXECUTED`, and rewriting resolved evidence).
+- **Lineage & Concurrency Constraints:** `fk_peb_retry_batch_plan_user`, `fk_pei_retry_item_lineage`, `uq_pei_retried_from_item UNIQUE (retried_from_item_id)`, `uq_planning_exec_items_plan_item_attempt UNIQUE (planning_plan_item_id, attempt_number)`, `trg_pei_retry_lineage_check` (locks batch then source item `FOR SHARE`), `trg_peb_terminal_no_active_items` + `trg_pei_block_active_in_terminal_batch` (serializes on `planning_execution_batches FOR SHARE`), `uq_planning_exec_items_active_plan_item` (`WHERE execution_status NOT IN ('CANCELLED', 'FAILED', 'BLOCKED', 'SKIPPED')`).
 - **Retry Transaction:** Locks `original_item FOR UPDATE` -> `_lock_input_fence(user_id)` -> `PlanningPlan FOR UPDATE` -> validates `execution_status == 'FAILED'`, `execution_outcome == 'NOT_EXECUTED'`, `retry_eligible is True`, `PlanningPlan.status == 'APPROVED'`, `now < expires_at`, `source_state_hash == original_batch.source_state_hash` -> creates new `PlanningExecutionBatch` (`retry_of_batch_id`), new `PlanningExecutionItem` (`retried_from_item_id`, `attempt_number + 1`), fresh `Workflow`/`Plan`/`PlanStep`, fresh `evaluate_step_policy()`, and new `ApprovalRequest` if `A2`.
-- **PostgreSQL 16 Deletion Semantics (`DELETE FROM goals`):**
-  1. `fk_pei_goal_user` (`ON DELETE SET NULL (goal_id)`) nulls only `goal_id`, leaving `user_id NOT NULL`.
-  2. `goal_milestones.goal_id` (`ON DELETE CASCADE`) deletes child milestones, firing `fk_pei_milestone_user` and `fk_pei_milestone_goal_user` (`ON DELETE SET NULL (milestone_id)`), nulling only `milestone_id`.
-  3. Because PostgreSQL composite FKs default to `MATCH SIMPLE`, `fk_pei_milestone_goal_user` skips FK validation as soon as either `goal_id` or `milestone_id` is `NULL` (preventing mid-cascade order errors).
-  4. `trg_pei_milestone_goal_consistent` (`DEFERRABLE INITIALLY DEFERRED`) checks `milestone_id IS NULL OR goal_id IS NOT NULL` at `COMMIT` time, after both `SET NULL` actions complete—succeeding across direct SQL, ORM deletion, bulk `DELETE FROM goals`, and reverting cleanly on `ROLLBACK`.
+- **PostgreSQL 16 Deletion Semantics (`DELETE FROM goals` — *Proposed, Execution Pending*):**
+  1. `trg_goals_clear_pei_refs` (`BEFORE DELETE ON goals`) atomically sets `goal_id = NULL, milestone_id = NULL` (preserving `user_id NOT NULL`) before `goals` is deleted and before `goal_milestones` cascades.
+  2. `fk_pei_goal_user` (`ON DELETE SET NULL (goal_id)`) and `fk_pei_milestone_goal_user` (`ON DELETE SET NULL (milestone_id)`) remain valid PG16 column-specific FKs for independent `goals`/`goal_milestones` integrity.
+  3. Immediate `ck_pei_milestone_requires_goal` (`milestone_id IS NULL OR goal_id IS NOT NULL`) holds at every instant across direct SQL, ORM, bulk deletes, and `ROLLBACK`. (Canonical inventory in [PHASE_6D_3_DATA_MODEL.md](PHASE_6D_3_DATA_MODEL.md) §3.)
 
 ---
 

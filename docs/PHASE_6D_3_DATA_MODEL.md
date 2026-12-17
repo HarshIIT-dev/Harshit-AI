@@ -1,6 +1,6 @@
 # PAIOS — Phase 6D.3: Planning-to-Execution Data Model
 
-**Status:** Design Only (Final Safety & Integrity Remediation — No migrations created in Phase 6D.3 design)
+**Status:** Design Only (Final PostgreSQL 16 DDL & Concurrency Remediation — **Proposed DDL, Execution Pending**; no migrations created)
 
 ---
 
@@ -15,7 +15,7 @@ Phase 6D.3 proposes **two** minimal bridge tables (`planning_execution_batches`,
 
 ---
 
-## 2. Proposed Tables & PostgreSQL 16 DDL
+## 2. Proposed PostgreSQL 16 DDL *(Proposed — Execution Pending)*
 
 ### 2.0 Supporting Constraint on `planning_plan_items`
 ```sql
@@ -24,8 +24,6 @@ ALTER TABLE planning_plan_items
 ```
 
 ### 2.1 `planning_execution_batches`
-Tracks an explicit user-initiated execution preparation (or retry batch) over an `APPROVED` `PlanningPlan`. Historical batch counters (`total_items`, `eligible_items`, `blocked_items`) are immutable snapshots of the batch at preparation time.
-
 ```sql
 CREATE TABLE planning_execution_batches (
     id UUID PRIMARY KEY,
@@ -44,8 +42,8 @@ CREATE TABLE planning_execution_batches (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT fk_peb_plan_user FOREIGN KEY (planning_plan_id, user_id)
         REFERENCES planning_plans(id, user_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_peb_retry_batch_user FOREIGN KEY (retry_of_batch_id, user_id)
-        REFERENCES planning_execution_batches(id, user_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_peb_retry_batch_plan_user FOREIGN KEY (retry_of_batch_id, planning_plan_id, user_id)
+        REFERENCES planning_execution_batches(id, planning_plan_id, user_id) ON DELETE RESTRICT,
     CONSTRAINT uq_planning_exec_batches_id_user UNIQUE (id, user_id),
     CONSTRAINT uq_planning_exec_batches_id_plan_user UNIQUE (id, planning_plan_id, user_id),
     CONSTRAINT uq_planning_exec_batches_user_idem UNIQUE (user_id, idempotency_key),
@@ -58,8 +56,6 @@ CREATE TABLE planning_execution_batches (
 ```
 
 ### 2.2 `planning_execution_items`
-Maps each selected `PlanningPlanItem` to its execution `Workflow`, attempt lineage, uncertain-outcome resolution metadata, and reconciliation state.
-
 ```sql
 CREATE TABLE planning_execution_items (
     id UUID PRIMARY KEY,
@@ -91,21 +87,25 @@ CREATE TABLE planning_execution_items (
         REFERENCES planning_execution_batches(id, planning_plan_id, user_id) ON DELETE CASCADE,
     CONSTRAINT fk_pei_plan_item_plan_user FOREIGN KEY (planning_plan_item_id, planning_plan_id, user_id)
         REFERENCES planning_plan_items(id, plan_id, user_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_pei_retry_item_user FOREIGN KEY (retried_from_item_id, user_id)
-        REFERENCES planning_execution_items(id, user_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_pei_retry_item_lineage FOREIGN KEY (retried_from_item_id, planning_plan_item_id, planning_plan_id, user_id)
+        REFERENCES planning_execution_items(id, planning_plan_item_id, planning_plan_id, user_id) ON DELETE RESTRICT,
     CONSTRAINT fk_pei_task_user FOREIGN KEY (task_id, user_id)
         REFERENCES tasks(id, user_id) ON DELETE SET NULL (task_id),
     CONSTRAINT fk_pei_goal_user FOREIGN KEY (goal_id, user_id)
         REFERENCES goals(id, user_id) ON DELETE SET NULL (goal_id),
-    CONSTRAINT fk_pei_milestone_user FOREIGN KEY (milestone_id, user_id)
-        REFERENCES goal_milestones(id, user_id) ON DELETE SET NULL (milestone_id),
     CONSTRAINT fk_pei_milestone_goal_user FOREIGN KEY (milestone_id, goal_id, user_id)
         REFERENCES goal_milestones(id, goal_id, user_id) ON DELETE SET NULL (milestone_id),
     CONSTRAINT fk_pei_workflow_user FOREIGN KEY (workflow_id, user_id)
         REFERENCES workflows(id, user_id) ON DELETE RESTRICT,
     CONSTRAINT uq_pei_id_user UNIQUE (id, user_id),
+    CONSTRAINT uq_pei_lineage_target UNIQUE (id, planning_plan_item_id, planning_plan_id, user_id),
     CONSTRAINT uq_pei_retried_from_item UNIQUE (retried_from_item_id),
     CONSTRAINT uq_planning_exec_items_plan_item_attempt UNIQUE (planning_plan_item_id, attempt_number),
+    CONSTRAINT ck_pei_milestone_requires_goal CHECK (milestone_id IS NULL OR goal_id IS NOT NULL),
+    CONSTRAINT ck_pei_retry_attempt_match CHECK (
+        (retried_from_item_id IS NULL AND attempt_number = 1)
+        OR (retried_from_item_id IS NOT NULL AND attempt_number > 1)
+    ),
     CONSTRAINT ck_pei_status CHECK (execution_status IN (
         'PENDING_ELIGIBILITY', 'BLOCKED', 'SKIPPED', 'WORKFLOW_CREATED',
         'AWAITING_APPROVAL', 'READY', 'CLAIMED', 'RUNNING',
@@ -118,26 +118,38 @@ CREATE TABLE planning_execution_items (
         'NOT_RUN', 'PASSED', 'FAILED'
     )),
     CONSTRAINT ck_pei_retry_safety CHECK (
-        (retry_eligible = false) OR (
-            execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED'
-        )
+        retry_eligible = (execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED')
     ),
-    CONSTRAINT ck_pei_verified_consistency CHECK (
-        (execution_status NOT IN ('VERIFIED', 'RECONCILED')) OR (
-            execution_outcome = 'EXECUTED'
-            AND verification_outcome = 'PASSED'
-            AND retry_eligible = false
-        )
+    CONSTRAINT ck_pei_outcome_status_consistency CHECK (
+        (execution_status IN ('PENDING_ELIGIBILITY', 'BLOCKED', 'SKIPPED', 'WORKFLOW_CREATED', 'AWAITING_APPROVAL', 'READY', 'CANCELLED', 'CLAIMED')
+            AND execution_outcome = 'NOT_STARTED' AND verification_outcome = 'NOT_RUN')
+        OR (execution_status IN ('RUNNING', 'OUTCOME_UNCERTAIN')
+            AND execution_outcome = 'UNCERTAIN' AND verification_outcome = 'NOT_RUN')
+        OR (execution_status IN ('VERIFIED', 'RECONCILED')
+            AND execution_outcome = 'EXECUTED' AND verification_outcome = 'PASSED')
+        OR (execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED' AND verification_outcome = 'NOT_RUN')
+        OR (execution_status = 'FAILED' AND execution_outcome = 'EXECUTED' AND verification_outcome = 'FAILED')
     ),
-    CONSTRAINT ck_pei_uncertain_consistency CHECK (
-        (execution_status != 'OUTCOME_UNCERTAIN') OR (
-            execution_outcome = 'UNCERTAIN' AND retry_eligible = false
-        )
-    ),
-    CONSTRAINT ck_pei_resolution_outcome CHECK (
-        resolution_outcome IS NULL OR resolution_outcome IN (
-            'CONFIRMED_NOT_EXECUTED', 'CONFIRMED_EXECUTED', 'STILL_UNKNOWN'
-        )
+    CONSTRAINT ck_pei_resolution_fields CHECK (
+        (resolution_outcome IS NULL AND resolved_at IS NULL AND resolution_evidence_json IS NULL)
+        OR (resolution_outcome = 'CONFIRMED_NOT_EXECUTED' AND resolved_at IS NOT NULL
+            AND resolution_evidence_json IS NOT NULL
+            AND jsonb_typeof(resolution_evidence_json) = 'object'
+            AND resolution_evidence_json ? 'evidence_type'
+            AND resolution_evidence_json ? 'proof_ref'
+            AND execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED' AND verification_outcome = 'NOT_RUN')
+        OR (resolution_outcome = 'CONFIRMED_EXECUTED' AND resolved_at IS NOT NULL
+            AND resolution_evidence_json IS NOT NULL
+            AND jsonb_typeof(resolution_evidence_json) = 'object'
+            AND resolution_evidence_json ? 'evidence_type'
+            AND resolution_evidence_json ? 'proof_ref'
+            AND execution_outcome = 'EXECUTED'
+            AND ((execution_status IN ('VERIFIED', 'RECONCILED') AND verification_outcome = 'PASSED')
+                 OR (execution_status = 'FAILED' AND verification_outcome = 'FAILED')))
+        OR (resolution_outcome = 'STILL_UNKNOWN' AND resolved_at IS NOT NULL
+            AND resolution_evidence_json IS NOT NULL
+            AND jsonb_typeof(resolution_evidence_json) = 'object'
+            AND execution_status = 'OUTCOME_UNCERTAIN' AND execution_outcome = 'UNCERTAIN' AND verification_outcome = 'NOT_RUN')
     )
 );
 
@@ -150,30 +162,314 @@ CREATE UNIQUE INDEX uq_planning_exec_items_workflow
     WHERE workflow_id IS NOT NULL;
 ```
 
+### 2.3 Triggers: Goal-Deletion, Immutability, State-Machine, Retry-Lineage & Terminal-Batch *(Proposed — Execution Pending)*
+```sql
+-- 1. Atomic Goal Deletion Cleanup (valid PG16: clears both goal_id and milestone_id before RI triggers fire)
+CREATE OR REPLACE FUNCTION fn_goals_clear_pei_refs()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+BEGIN
+    UPDATE planning_execution_items
+    SET goal_id = NULL, milestone_id = NULL, updated_at = now()
+    WHERE goal_id = OLD.id AND user_id = OLD.user_id;
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER trg_goals_clear_pei_refs
+BEFORE DELETE ON goals
+FOR EACH ROW
+EXECUTE FUNCTION fn_goals_clear_pei_refs();
+
+-- 2. Immutable Batch Snapshot Counters & Provenance
+CREATE OR REPLACE FUNCTION fn_peb_immutable_snapshots()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+BEGIN
+    IF NEW.user_id != OLD.user_id
+       OR NEW.planning_plan_id != OLD.planning_plan_id
+       OR NEW.planning_plan_version != OLD.planning_plan_version
+       OR NEW.source_state_hash != OLD.source_state_hash
+       OR NEW.retry_of_batch_id IS DISTINCT FROM OLD.retry_of_batch_id
+       OR NEW.total_items != OLD.total_items
+       OR NEW.eligible_items != OLD.eligible_items
+       OR NEW.blocked_items != OLD.blocked_items
+    THEN
+        RAISE EXCEPTION 'Historical planning_execution_batches snapshot fields are immutable.'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_peb_immutable_snapshots
+BEFORE UPDATE ON planning_execution_batches
+FOR EACH ROW
+EXECUTE FUNCTION fn_peb_immutable_snapshots();
+
+-- 3. Complete Item State-Tuple Guard (enforced on EVERY UPDATE, even same-status & direct SQL)
+CREATE OR REPLACE FUNCTION fn_pei_state_tuple_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+    v_tuple_unchanged BOOLEAN;
+BEGIN
+    -- Prevent reverting or mutating reconciliation evidence once submitted
+    IF OLD.evidence_submitted = true AND (
+        NEW.evidence_submitted = false
+        OR NEW.evidence_reference IS DISTINCT FROM OLD.evidence_reference
+        OR NEW.progress_reconciled_at IS DISTINCT FROM OLD.progress_reconciled_at
+    ) THEN
+        RAISE EXCEPTION 'Reconciled evidence fields on item (%) are immutable.', OLD.id
+            USING ERRCODE = '23514';
+    END IF;
+
+    v_tuple_unchanged := (
+        NEW.execution_status = OLD.execution_status
+        AND NEW.execution_outcome = OLD.execution_outcome
+        AND NEW.verification_outcome = OLD.verification_outcome
+        AND NEW.retry_eligible = OLD.retry_eligible
+        AND NEW.resolution_outcome IS NOT DISTINCT FROM OLD.resolution_outcome
+        AND NEW.resolution_evidence_json::text IS NOT DISTINCT FROM OLD.resolution_evidence_json::text
+        AND NEW.resolved_at IS NOT DISTINCT FROM OLD.resolved_at
+    );
+
+    IF v_tuple_unchanged THEN
+        RETURN NEW;
+    END IF;
+
+    -- Once resolved as CONFIRMED_NOT_EXECUTED or CONFIRMED_EXECUTED, resolution & outcome fields are immutable
+    IF OLD.resolution_outcome IN ('CONFIRMED_NOT_EXECUTED', 'CONFIRMED_EXECUTED') THEN
+        IF NOT (
+            OLD.execution_status = 'VERIFIED' AND NEW.execution_status = 'RECONCILED'
+            AND NEW.execution_outcome = OLD.execution_outcome
+            AND NEW.verification_outcome = OLD.verification_outcome
+            AND NEW.retry_eligible = OLD.retry_eligible
+            AND NEW.resolution_outcome = OLD.resolution_outcome
+            AND NEW.resolution_evidence_json::text = OLD.resolution_evidence_json::text
+            AND NEW.resolved_at = OLD.resolved_at
+        ) THEN
+            RAISE EXCEPTION 'Resolved outcome/evidence on item (%) is immutable.', OLD.id
+                USING ERRCODE = '23514';
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    -- Legal state-tuple transitions
+    IF (OLD.execution_status = 'PENDING_ELIGIBILITY' AND NEW.execution_status IN ('BLOCKED', 'SKIPPED', 'WORKFLOW_CREATED', 'CANCELLED') AND NEW.resolution_outcome IS NULL)
+       OR (OLD.execution_status IN ('BLOCKED', 'SKIPPED') AND NEW.execution_status = 'CANCELLED' AND NEW.resolution_outcome IS NULL)
+       OR (OLD.execution_status = 'WORKFLOW_CREATED' AND NEW.execution_status IN ('AWAITING_APPROVAL', 'READY', 'BLOCKED', 'CANCELLED') AND NEW.resolution_outcome IS NULL)
+       OR (OLD.execution_status = 'AWAITING_APPROVAL' AND NEW.execution_status IN ('READY', 'CANCELLED', 'FAILED') AND NEW.resolution_outcome IS NULL)
+       OR (OLD.execution_status = 'READY' AND NEW.execution_status IN ('CLAIMED', 'BLOCKED', 'CANCELLED') AND NEW.resolution_outcome IS NULL)
+       OR (OLD.execution_status = 'CLAIMED' AND NEW.execution_status IN ('RUNNING', 'OUTCOME_UNCERTAIN', 'FAILED') AND NEW.resolution_outcome IS NULL)
+       OR (OLD.execution_status = 'RUNNING' AND NEW.execution_status IN ('VERIFIED', 'FAILED', 'OUTCOME_UNCERTAIN') AND NEW.resolution_outcome IS NULL)
+       OR (OLD.execution_status = 'VERIFIED' AND NEW.execution_status = 'RECONCILED' AND NEW.resolution_outcome IS NOT DISTINCT FROM OLD.resolution_outcome)
+       -- OUTCOME_UNCERTAIN: STILL_UNKNOWN (same-status inspection) or CONFIRMED_NOT_EXECUTED / CONFIRMED_EXECUTED (never NULL resolution)
+       OR (OLD.execution_status = 'OUTCOME_UNCERTAIN' AND NEW.execution_status = 'OUTCOME_UNCERTAIN' AND NEW.resolution_outcome = 'STILL_UNKNOWN')
+       OR (OLD.execution_status = 'OUTCOME_UNCERTAIN' AND NEW.execution_status = 'FAILED' AND NEW.execution_outcome = 'NOT_EXECUTED' AND NEW.retry_eligible = true AND NEW.resolution_outcome = 'CONFIRMED_NOT_EXECUTED')
+       OR (OLD.execution_status = 'OUTCOME_UNCERTAIN' AND NEW.execution_status = 'VERIFIED' AND NEW.execution_outcome = 'EXECUTED' AND NEW.verification_outcome = 'PASSED' AND NEW.retry_eligible = false AND NEW.resolution_outcome = 'CONFIRMED_EXECUTED')
+       OR (OLD.execution_status = 'OUTCOME_UNCERTAIN' AND NEW.execution_status = 'FAILED' AND NEW.execution_outcome = 'EXECUTED' AND NEW.verification_outcome = 'FAILED' AND NEW.retry_eligible = false AND NEW.resolution_outcome = 'CONFIRMED_EXECUTED')
+    THEN
+        RETURN NEW;
+    END IF;
+
+    RAISE EXCEPTION 'Illegal planning_execution_items state-tuple transition from (% / % / %) to (% / % / % / res=%).',
+        OLD.execution_status, OLD.execution_outcome, OLD.retry_eligible,
+        NEW.execution_status, NEW.execution_outcome, NEW.retry_eligible, NEW.resolution_outcome
+        USING ERRCODE = '23514';
+END;
+$$;
+
+CREATE TRIGGER trg_pei_state_tuple_guard
+BEFORE UPDATE ON planning_execution_items
+FOR EACH ROW
+EXECUTE FUNCTION fn_pei_state_tuple_guard();
+
+-- 4. Deferred Retry-Lineage Guard (reads current persisted row at commit time)
+CREATE OR REPLACE FUNCTION fn_pei_retry_lineage_check()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+    v_curr RECORD;
+    v_src RECORD;
+    v_batch_retry_of UUID;
+BEGIN
+    SELECT retried_from_item_id, batch_id, attempt_number
+    INTO v_curr
+    FROM planning_execution_items
+    WHERE id = NEW.id;
+
+    IF NOT FOUND OR v_curr.retried_from_item_id IS NULL THEN
+        RETURN NULL;
+    END IF;
+
+    -- Lock batch before source item to preserve global lock order (batches -> items)
+    SELECT retry_of_batch_id INTO v_batch_retry_of
+    FROM planning_execution_batches
+    WHERE id = v_curr.batch_id
+    FOR SHARE;
+
+    SELECT batch_id, attempt_number, execution_status, execution_outcome, retry_eligible
+    INTO v_src
+    FROM planning_execution_items
+    WHERE id = v_curr.retried_from_item_id
+    FOR SHARE;
+
+    IF v_batch_retry_of IS DISTINCT FROM v_src.batch_id THEN
+        RAISE EXCEPTION 'Retry item batch (%) retry_of_batch_id (%) must match source item batch (%).',
+            v_curr.batch_id, v_batch_retry_of, v_src.batch_id USING ERRCODE = '23514';
+    END IF;
+
+    IF v_curr.attempt_number != v_src.attempt_number + 1 THEN
+        RAISE EXCEPTION 'Retry attempt_number (%) must equal source attempt_number + 1 (%).',
+            v_curr.attempt_number, v_src.attempt_number + 1 USING ERRCODE = '23514';
+    END IF;
+
+    IF NOT (v_src.execution_status = 'FAILED' AND v_src.execution_outcome = 'NOT_EXECUTED' AND v_src.retry_eligible) THEN
+        RAISE EXCEPTION 'Source item (%) is not retry-eligible.', v_curr.retried_from_item_id
+            USING ERRCODE = '23514';
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER trg_pei_retry_lineage_check
+AFTER INSERT ON planning_execution_items
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION fn_pei_retry_lineage_check();
+
+-- 5. Deferred Batch Terminal-State Guards (re-read current persisted row state, handle DELETEs)
+CREATE OR REPLACE FUNCTION fn_peb_terminal_no_active_items()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+    v_batch_status VARCHAR(32);
+BEGIN
+    SELECT status INTO v_batch_status
+    FROM planning_execution_batches
+    WHERE id = NEW.id;
+
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+
+    IF v_batch_status IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'SUPERSEDED_BLOCKED', 'EXPIRED', 'PARTIAL_SUCCESS') THEN
+        IF EXISTS (
+            SELECT 1 FROM planning_execution_items
+            WHERE batch_id = NEW.id
+              AND execution_status IN ('CLAIMED', 'RUNNING', 'OUTCOME_UNCERTAIN')
+        ) THEN
+            RAISE EXCEPTION 'Batch (%) cannot be % while items remain CLAIMED, RUNNING, or OUTCOME_UNCERTAIN.',
+                NEW.id, v_batch_status USING ERRCODE = '23514';
+        END IF;
+
+        IF v_batch_status = 'CANCELLED' AND EXISTS (
+            SELECT 1 FROM planning_execution_items
+            WHERE batch_id = NEW.id
+              AND (execution_status IN ('VERIFIED', 'RECONCILED') OR execution_outcome = 'EXECUTED')
+        ) THEN
+            RAISE EXCEPTION 'Batch (%) cannot be CANCELLED when items are VERIFIED, RECONCILED, or EXECUTED.',
+                NEW.id USING ERRCODE = '23514';
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER trg_peb_terminal_no_active_items
+AFTER INSERT OR UPDATE OF status ON planning_execution_batches
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION fn_peb_terminal_no_active_items();
+
+CREATE OR REPLACE FUNCTION fn_pei_block_active_in_terminal_batch()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+    v_item RECORD;
+    v_batch_status VARCHAR(32);
+BEGIN
+    SELECT batch_id, execution_status, execution_outcome
+    INTO v_item
+    FROM planning_execution_items
+    WHERE id = NEW.id;
+
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+
+    SELECT status INTO v_batch_status
+    FROM planning_execution_batches
+    WHERE id = v_item.batch_id
+    FOR SHARE;
+
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+
+    IF v_batch_status IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'SUPERSEDED_BLOCKED', 'EXPIRED', 'PARTIAL_SUCCESS') THEN
+        IF v_item.execution_status IN ('CLAIMED', 'RUNNING', 'OUTCOME_UNCERTAIN') THEN
+            RAISE EXCEPTION 'Item (%) cannot be % inside final/terminal batch (%).',
+                NEW.id, v_item.execution_status, v_item.batch_id USING ERRCODE = '23514';
+        END IF;
+        IF v_batch_status = 'CANCELLED' AND (v_item.execution_status IN ('VERIFIED', 'RECONCILED') OR v_item.execution_outcome = 'EXECUTED') THEN
+            RAISE EXCEPTION 'Item (%) cannot be %/% inside CANCELLED batch (%).',
+                NEW.id, v_item.execution_status, v_item.execution_outcome, v_item.batch_id USING ERRCODE = '23514';
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER trg_pei_block_active_in_terminal_batch
+AFTER INSERT OR UPDATE OF execution_status, execution_outcome ON planning_execution_items
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION fn_pei_block_active_in_terminal_batch();
+```
+
 ---
 
-## 3. Why This Satisfies Every PostgreSQL 16 `ON DELETE`, `FK`, and `CHECK` Rule
+## 3. Canonical Foreign-Key & Constraint Inventory *(Single Source of Truth)*
 
-1. **Goal Deletion (`DELETE FROM goals`):**
-   - `goals` has `goal_milestones.goal_id -> goals.id ON DELETE CASCADE`.
-   - When a `Goal` is deleted, `fk_pei_goal_user` fires `ON DELETE SET NULL (goal_id)` (nulling **only** `goal_id`, leaving `user_id NOT NULL` intact), and `goal_milestones` cascade deletion triggers `fk_pei_milestone_user` + `fk_pei_milestone_goal_user` `ON DELETE SET NULL (milestone_id)` (nulling **only** `milestone_id`).
-   - Why no immediate `CHECK (milestone_id IS NULL OR goal_id IS NOT NULL)`? An immediate row-level `CHECK` would fail if `fk_pei_goal_user` nulled `goal_id` before `goal_milestones` cascade nulled `milestone_id`. Instead, `fk_pei_milestone_goal_user` uses PostgreSQL `MATCH SIMPLE` (immediately satisfied once either `goal_id` or `milestone_id` is `NULL`), and a **`DEFERRABLE INITIALLY DEFERRED` constraint trigger** (`trg_pei_milestone_goal_consistent`) validates `milestone_id IS NULL OR goal_id IS NOT NULL` at `COMMIT` time (consistent with `ADR-017`).
-2. **Task Deletion (`DELETE FROM tasks`):** `fk_pei_task_user` uses `ON DELETE SET NULL (task_id)`, nulling only `task_id` while preserving `user_id` and historical execution auditability.
-3. **Milestone Deletion (`DELETE FROM goal_milestones`):** `fk_pei_milestone_user` and `fk_pei_milestone_goal_user` use `ON DELETE SET NULL (milestone_id)`, nulling only `milestone_id` while preserving `goal_id` and `user_id`.
-4. **Planning Plan / Plan Item Deletion (`DELETE FROM planning_plans | planning_plan_items`):** `ON DELETE RESTRICT` on `fk_peb_plan_user` and `fk_pei_plan_item_plan_user` blocks deletion of any plan/item referenced by execution history (complementing `trg_planning_plans_immutable`).
-5. **Workflow Deletion (`DELETE FROM workflows`):** `ON DELETE RESTRICT` on `fk_pei_workflow_user` preserves the workflow, execution, and verification ledger.
-
----
-
-## 4. Database-Enforced vs. Service-Validated Invariants
-
-| Invariant | Enforcement Layer | Mechanism |
+| Table | Constraint / Index / Trigger Name | Type & Definition |
 | --- | --- | --- |
-| Owner isolation across all links | **PostgreSQL 16 DB** | Composite FKs including `user_id` on every parent/child relationship |
-| Execution item belongs to batch's exact `PlanningPlan` | **PostgreSQL 16 DB** | Dual 3-column FKs `fk_pei_batch_plan_user` and `fk_pei_plan_item_plan_user` |
-| Milestone belongs to `goal_id` without breaking `DELETE FROM goals` | **PostgreSQL 16 DB** | `fk_pei_milestone_goal_user` (`MATCH SIMPLE`) + `DEFERRABLE INITIALLY DEFERRED` trigger `trg_pei_milestone_goal_consistent` |
-| No duplicate active/uncertain/verified item execution | **PostgreSQL 16 DB** | Partial unique index `uq_planning_exec_items_active_plan_item` |
-| Initial equality of `(task_id, goal_id, milestone_id)` with `PlanningPlanItem` | **Service Validation** | Copied deterministically from `PlanningPlanItem` at preparation time (cannot be a permanent equality constraint because operational FKs may later `SET NULL`) |
+| `goals` | `trg_goals_clear_pei_refs` | `BEFORE DELETE` trigger clearing `(goal_id, milestone_id) = (NULL, NULL)` atomically |
+| `planning_plan_items` | `uq_planning_items_id_plan_user` | `UNIQUE (id, plan_id, user_id)` |
+| `planning_execution_batches` | `fk_peb_plan_user`, `fk_peb_retry_batch_plan_user` | `ON DELETE RESTRICT` |
+| `planning_execution_batches` | `uq_planning_exec_batches_id_user`, `uq_planning_exec_batches_id_plan_user`, `uq_planning_exec_batches_user_idem` | Identity, plan-scoped identity, idempotency |
+| `planning_execution_batches` | `ck_peb_status`, `trg_peb_immutable_snapshots`, `trg_peb_terminal_no_active_items` | Status check, immutable counters/provenance, deferred terminal-state guard |
+| `planning_execution_items` | `fk_pei_batch_plan_user` (`ON DELETE CASCADE`), `fk_pei_plan_item_plan_user` (`ON DELETE RESTRICT`), `fk_pei_retry_item_lineage` (`ON DELETE RESTRICT`), `fk_pei_workflow_user` (`ON DELETE RESTRICT`) | Batch/plan/lineage/workflow integrity |
+| `planning_execution_items` | `fk_pei_task_user` (`ON DELETE SET NULL (task_id)`), `fk_pei_goal_user` (`ON DELETE SET NULL (goal_id)`), `fk_pei_milestone_goal_user` (`ON DELETE SET NULL (milestone_id)`) | Valid PG16 column-specific `SET NULL` preserving `user_id NOT NULL` |
+| `planning_execution_items` | `uq_pei_id_user`, `uq_pei_lineage_target`, `uq_pei_retried_from_item`, `uq_planning_exec_items_plan_item_attempt`, `uq_planning_exec_items_active_plan_item`, `uq_planning_exec_items_workflow` | Identity, lineage, single-retry, attempt, active-item partial unique index, workflow uniqueness |
+| `planning_execution_items` | `ck_pei_milestone_requires_goal`, `ck_pei_retry_attempt_match`, `ck_pei_status`, `ck_pei_execution_outcome`, `ck_pei_verification_outcome`, `ck_pei_retry_safety`, `ck_pei_outcome_status_consistency`, `ck_pei_resolution_fields` | Immediate row-level checks |
+| `planning_execution_items` | `trg_pei_state_tuple_guard`, `trg_pei_retry_lineage_check`, `trg_pei_block_active_in_terminal_batch` | Full 7-field tuple transition/immutability guard, deferred lineage & serialized terminal-batch guards |
+
+---
+
+## 4. PostgreSQL 16 Goal-Deletion Semantics *(Proposed — Execution Pending)*
+
+- **Why `ON DELETE SET NULL (goal_id, milestone_id)` was removed:** PostgreSQL 15+/16 requires every column in `ON DELETE SET NULL (col_list)` to belong to the referencing FK itself; `milestone_id` is not part of `fk_pei_goal_user (goal_id, user_id)`.
+- **Valid Replacement (`trg_goals_clear_pei_refs` + `fk_pei_goal_user` + `fk_pei_milestone_goal_user` + `ck_pei_milestone_requires_goal`):**
+  - `DELETE FROM goals` (ORM, direct SQL, or bulk) fires `BEFORE DELETE ON goals` (`trg_goals_clear_pei_refs`), which atomically sets `goal_id = NULL, milestone_id = NULL` (preserving `user_id NOT NULL`) **before** `goals` is deleted and **before** `goal_milestones` cascades (`ON DELETE CASCADE`). `ck_pei_milestone_requires_goal` holds at every instant.
+  - Concurrent `INSERT`/`UPDATE` on `planning_execution_items` referencing `goal_id = OLD.id` takes a `FOR KEY SHARE` lock on `goals(id = OLD.id)` via `fk_pei_goal_user`, serializing with `DELETE FROM goals`'s row lock.
+  - Independent `DELETE FROM goal_milestones` fires `fk_pei_milestone_goal_user` (`ON DELETE SET NULL (milestone_id)`), preserving `goal_id` and `user_id`.
+  - Independent `DELETE FROM tasks` fires `fk_pei_task_user` (`ON DELETE SET NULL (task_id)`), preserving `user_id`.
+  - `ROLLBACK` reverts `trg_goals_clear_pei_refs` and all cascades atomically.
 
 ---
 
@@ -185,11 +481,11 @@ erDiagram
     planning_plans ||--o{ planning_plan_items : contains
     planning_plans ||--o{ planning_execution_batches : "prepared into (ON DELETE RESTRICT)"
     planning_execution_batches ||--o{ planning_execution_items : "contains (id, planning_plan_id, user_id)"
-    planning_execution_batches ||--o| planning_execution_batches : "retry_of_batch_id"
+    planning_execution_batches ||--o| planning_execution_batches : "retry_of_batch_id (same plan & user)"
     planning_plan_items ||--o{ planning_execution_items : "mapped to (id, plan_id, user_id)"
-    planning_execution_items ||--o| planning_execution_items : "retried_from_item_id"
+    planning_execution_items ||--o| planning_execution_items : "retried_from_item_id (unique, same item/plan/user)"
     tasks ||--o{ planning_execution_items : "ON DELETE SET NULL (task_id)"
-    goals ||--o{ planning_execution_items : "ON DELETE SET NULL (goal_id)"
+    goals ||--o{ planning_execution_items : "BEFORE DELETE clears (goal_id, milestone_id)"
     goal_milestones ||--o{ planning_execution_items : "ON DELETE SET NULL (milestone_id)"
     workflows ||--o| planning_execution_items : "executes (ON DELETE RESTRICT)"
     workflows ||--o{ approval_requests : gates
