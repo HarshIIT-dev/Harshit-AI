@@ -45,7 +45,7 @@
 
 ## 4. Proposed PostgreSQL 16 DDL & Verification Status
 
-All DDL (`planning_execution_batches`, `planning_execution_items`, `trg_goals_clear_pei_refs`, `trg_peb_immutable_snapshots`, `trg_pei_state_tuple_guard`, `ck_pei_milestone_requires_goal`, `trg_pei_retry_lineage_check`, `trg_peb_terminal_no_active_items`, `trg_pei_block_active_in_terminal_batch`) is documented in [PHASE_6D_3_DATA_MODEL.md](PHASE_6D_3_DATA_MODEL.md) §2–3 and is explicitly **Proposed / Pending Execution** (not yet executed against PostgreSQL 16 due to strict Design-Only boundaries).
+All DDL (`planning_execution_batches`, `planning_execution_items`, `planning_execution_resolutions`, `trg_per_immutable`, `trg_per_chain_integrity`, `trg_per_sync_with_item`, `trg_pei_require_resolution_history`, `trg_er_serialize_with_pei`, `trg_goals_clear_pei_refs`, `trg_peb_immutable_snapshots`, `trg_pei_initial_state_guard`, `trg_pei_state_tuple_guard`, `ck_pei_milestone_requires_goal`, `ck_pei_claimed_requires_workflow`, `trg_pei_retry_lineage_check`, `trg_peb_terminal_no_active_items`, `trg_pei_block_active_in_terminal_batch`) is documented in [PHASE_6D_3_DATA_MODEL.md](PHASE_6D_3_DATA_MODEL.md) §2–3 and is explicitly **Proposed / Pending Execution** (not yet executed against PostgreSQL 16 due to strict Design-Only boundaries).
 
 ---
 

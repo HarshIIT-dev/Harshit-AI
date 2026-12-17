@@ -20,7 +20,7 @@
 | Field | Allowed Values | Authority Permitted to Set |
 | --- | --- | --- |
 | `execution_status` | `PENDING_ELIGIBILITY`, `BLOCKED`, `SKIPPED`, `WORKFLOW_CREATED`, `AWAITING_APPROVAL`, `READY`, `CLAIMED`, `RUNNING`, `OUTCOME_UNCERTAIN`, `VERIFIED`, `FAILED`, `CANCELLED`, `RECONCILED` | Execution coordinator (`Tx1`–`Tx5`, `cancel`, `resolve-uncertain`) |
-| `execution_outcome` | `NOT_STARTED`, `NOT_EXECUTED`, `EXECUTED`, `UNCERTAIN` | Execution coordinator (`Tx4` / `resolve-uncertain` with DB or provider evidence) |
+| `execution_outcome` | `NOT_STARTED`, `NOT_EXECUTED`, `DISPATCHED`, `EXECUTED`, `UNCERTAIN` | Execution coordinator (`Tx4a_start` -> `DISPATCHED`; `Tx4b_finish` / `resolve-uncertain` -> `EXECUTED`/`NOT_EXECUTED`/`UNCERTAIN`) |
 | `verification_outcome` | `NOT_RUN`, `PASSED`, `FAILED` | Independent `verifier` / `VerificationRecord` handler (`Tx4` / `resolve-uncertain`) |
 | `retry_eligible` | `BOOLEAN` (`true` iff `execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED'`) | Derived by coordinator; enforced by PostgreSQL `ck_pei_retry_safety` |
 
@@ -42,7 +42,7 @@
 
 ## 4. PostgreSQL Constraints & Transaction Rules
 
-- **Outcome/Retry Safety Constraints:** `ck_pei_retry_safety` (`retry_eligible = (execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED')`), `ck_pei_outcome_status_consistency`, `ck_pei_resolution_fields` (`evidence_type`/`proof_ref`), and `trg_pei_state_tuple_guard` (blocks same-status tuple bypasses, `OUTCOME_UNCERTAIN -> FAILED` without `CONFIRMED_NOT_EXECUTED`, and rewriting resolved evidence).
+- **Outcome/Retry Safety Constraints:** `ck_pei_retry_safety` (`retry_eligible = (execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED')`), `ck_pei_claimed_requires_workflow`, `ck_pei_outcome_status_consistency`, `ck_pei_resolution_fields` (`evidence_type`/`proof_ref`), `trg_pei_initial_state_guard` (`BEFORE INSERT`), `trg_pei_state_tuple_guard` + `trg_er_serialize_with_pei` (blocks same-status tuple bypasses, `OUTCOME_UNCERTAIN -> FAILED` without `CONFIRMED_NOT_EXECUTED`, `CLAIMED -> FAILED` if `ExecutionRecord` exists, and rewriting resolved evidence or lineage), and authoritative resolution chain `planning_execution_resolutions` (`uq_per_supersedes`, `trg_per_immutable`, `trg_per_chain_integrity`, `trg_per_sync_with_item`, `trg_pei_require_resolution_history`, `ON DELETE RESTRICT`, `REVOKE TRUNCATE`).
 - **Lineage & Concurrency Constraints:** `fk_peb_retry_batch_plan_user`, `fk_pei_retry_item_lineage`, `uq_pei_retried_from_item UNIQUE (retried_from_item_id)`, `uq_planning_exec_items_plan_item_attempt UNIQUE (planning_plan_item_id, attempt_number)`, `trg_pei_retry_lineage_check` (locks batch then source item `FOR SHARE`), `trg_peb_terminal_no_active_items` + `trg_pei_block_active_in_terminal_batch` (serializes on `planning_execution_batches FOR SHARE`), `uq_planning_exec_items_active_plan_item` (`WHERE execution_status NOT IN ('CANCELLED', 'FAILED', 'BLOCKED', 'SKIPPED')`).
 - **Retry Transaction:** Locks `original_item FOR UPDATE` -> `_lock_input_fence(user_id)` -> `PlanningPlan FOR UPDATE` -> validates `execution_status == 'FAILED'`, `execution_outcome == 'NOT_EXECUTED'`, `retry_eligible is True`, `PlanningPlan.status == 'APPROVED'`, `now < expires_at`, `source_state_hash == original_batch.source_state_hash` -> creates new `PlanningExecutionBatch` (`retry_of_batch_id`), new `PlanningExecutionItem` (`retried_from_item_id`, `attempt_number + 1`), fresh `Workflow`/`Plan`/`PlanStep`, fresh `evaluate_step_policy()`, and new `ApprovalRequest` if `A2`.
 - **PostgreSQL 16 Deletion Semantics (`DELETE FROM goals` — *Proposed, Execution Pending*):**
@@ -62,7 +62,7 @@
 
 ---
 
-## 6. Remaining Limitations & Unresolved Decisions
+## 6. Closed Product Decisions & Remaining Limitations
 
-- **Unresolved Decisions (unchanged, awaiting human approval):** (1) Whether `reconcile` may ever auto-complete `Task.status` or keep it user-confirmed; (2) synchronous vs. chunked `run()` execution cap before Phase 6E background workers; (3) confirmation that Phase 6D.3 stays scoped to `REGISTERED_MOCK_TOOLS`.
-- **Limitation:** External-tool `CONFIRMED_NOT_EXECUTED` / `CONFIRMED_EXECUTED` evidence verification relies on future Phase 6E/7 provider lookup adapters; in Phase 6D.3, only DB-backed `ExecutionRecord` / `VerificationRecord` evidence exists for mock tools.
+- **Closed Product Decisions (Approved Design Constraints):** (1) `Task.status` is **never** auto-completed on tool return (execution, verification, milestone evidence reconciliation, and task completion remain distinct); (2) `run()` uses bounded synchronous chunked execution (`max_items` cap + duration budget, per-item commit with zero DB locks during tool calls, explicit chunk resumption, and inter-chunk cancellation — no background workers claimed); (3) Phase 6D.3 is strictly scoped to `REGISTERED_MOCK_TOOLS` (`research.mock_search`, `workspace.mock_list`, `task.mock_create_or_update`, `artifact.mock_create`).
+- **Remaining Limitation:** External-tool `CONFIRMED_NOT_EXECUTED` / `CONFIRMED_EXECUTED` evidence verification relies on future Phase 6E/7 provider lookup adapters; in Phase 6D.3, only DB-backed `ExecutionRecord` / `VerificationRecord` evidence exists for mock tools.
