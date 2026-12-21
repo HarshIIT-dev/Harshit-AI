@@ -1400,6 +1400,7 @@ class PlanningPlanItem(Base):
     plan: Mapped["PlanningPlan"] = relationship(back_populates="items")
 
     __table_args__ = (
+        UniqueConstraint("id", "plan_id", "user_id", name="uq_planning_items_id_plan_user"),
         ForeignKeyConstraint(
             ["plan_id", "user_id"],
             ["planning_plans.id", "planning_plans.user_id"],
@@ -1450,4 +1451,365 @@ class PlanningInputFence(Base):
 
     __table_args__ = (
         CheckConstraint("input_version >= 1", name="planning_input_fence_version_positive"),
+    )
+
+
+class PlanningExecutionBatch(Base):
+    """Execution batch bridging an approved PlanningPlan to controlled workflow execution."""
+
+    __tablename__ = "planning_execution_batches"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    planning_plan_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    planning_plan_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_state_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    retry_of_batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    active_chunk_token: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    chunk_owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chunk_lease_acquired_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    chunk_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    total_items: Mapped[int] = mapped_column(Integer, nullable=False)
+    eligible_items: Mapped[int] = mapped_column(Integer, nullable=False)
+    blocked_items: Mapped[int] = mapped_column(Integer, nullable=False)
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    items: Mapped[list["PlanningExecutionItem"]] = relationship(
+        back_populates="batch",
+        foreign_keys="[PlanningExecutionItem.batch_id]",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["planning_plan_id", "user_id"],
+            ["planning_plans.id", "planning_plans.user_id"],
+            ondelete="RESTRICT",
+            name="fk_peb_plan_user",
+        ),
+        ForeignKeyConstraint(
+            ["retry_of_batch_id", "planning_plan_id", "user_id"],
+            [
+                "planning_execution_batches.id",
+                "planning_execution_batches.planning_plan_id",
+                "planning_execution_batches.user_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_peb_retry_batch_plan_user",
+        ),
+        UniqueConstraint("id", "user_id", name="uq_planning_exec_batches_id_user"),
+        UniqueConstraint(
+            "id", "planning_plan_id", "user_id", name="uq_planning_exec_batches_id_plan_user"
+        ),
+        UniqueConstraint("user_id", "idempotency_key", name="uq_planning_exec_batches_user_idem"),
+        CheckConstraint("total_items >= 0", name="ck_peb_total_items_nonneg"),
+        CheckConstraint("eligible_items >= 0", name="ck_peb_eligible_items_nonneg"),
+        CheckConstraint("blocked_items >= 0", name="ck_peb_blocked_items_nonneg"),
+        CheckConstraint(
+            "status IN ('PREPARED', 'AWAITING_AUTHORIZATION', 'AUTHORIZED', 'RUNNING', "
+            "'CANCELLING', 'PARTIAL_SUCCESS', 'SUCCEEDED', 'FAILED', 'CANCELLED', "
+            "'SUPERSEDED_BLOCKED', 'EXPIRED')",
+            name="ck_peb_status",
+        ),
+        CheckConstraint(
+            "(active_chunk_token IS NULL AND chunk_owner_id IS NULL "
+            "AND chunk_lease_acquired_at IS NULL AND chunk_lease_expires_at IS NULL) "
+            "OR (active_chunk_token IS NOT NULL AND chunk_owner_id IS NOT NULL "
+            "AND chunk_lease_acquired_at IS NOT NULL AND chunk_lease_expires_at IS NOT NULL "
+            "AND chunk_lease_expires_at > chunk_lease_acquired_at)",
+            name="ck_peb_chunk_lease_consistency",
+        ),
+        CheckConstraint(
+            "status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'SUPERSEDED_BLOCKED', "
+            "'EXPIRED', 'PARTIAL_SUCCESS') OR active_chunk_token IS NULL",
+            name="ck_peb_terminal_no_lease",
+        ),
+        Index("ix_peb_user_status", "user_id", "status"),
+    )
+
+
+class PlanningExecutionItem(Base):
+    """Per-plan-item execution, outcome, verification, and resolution state."""
+
+    __tablename__ = "planning_execution_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    batch_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    planning_plan_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    planning_plan_item_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    retried_from_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    task_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    goal_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    milestone_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    workflow_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    execution_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    execution_outcome: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="NOT_STARTED", server_default="NOT_STARTED"
+    )
+    verification_outcome: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="NOT_RUN", server_default="NOT_RUN"
+    )
+    retry_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    resolution_outcome: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    resolution_evidence_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONType, nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempt_number: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    evidence_submitted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    evidence_reference: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    progress_reconciled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    blocker_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    batch: Mapped["PlanningExecutionBatch"] = relationship(
+        back_populates="items",
+        foreign_keys=[batch_id],
+    )
+    resolutions: Mapped[list["PlanningExecutionResolution"]] = relationship(
+        back_populates="execution_item",
+        order_by="PlanningExecutionResolution.sequence_number",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["batch_id", "planning_plan_id", "user_id"],
+            [
+                "planning_execution_batches.id",
+                "planning_execution_batches.planning_plan_id",
+                "planning_execution_batches.user_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_pei_batch_plan_user",
+        ),
+        ForeignKeyConstraint(
+            ["planning_plan_item_id", "planning_plan_id", "user_id"],
+            [
+                "planning_plan_items.id",
+                "planning_plan_items.plan_id",
+                "planning_plan_items.user_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_pei_plan_item_plan_user",
+        ),
+        ForeignKeyConstraint(
+            ["retried_from_item_id", "planning_plan_item_id", "planning_plan_id", "user_id"],
+            [
+                "planning_execution_items.id",
+                "planning_execution_items.planning_plan_item_id",
+                "planning_execution_items.planning_plan_id",
+                "planning_execution_items.user_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_pei_retry_item_lineage",
+        ),
+        ForeignKeyConstraint(
+            ["task_id", "user_id"],
+            ["tasks.id", "tasks.user_id"],
+            ondelete="SET NULL",
+            name="fk_pei_task_user",
+        ),
+        ForeignKeyConstraint(
+            ["goal_id", "user_id"],
+            ["goals.id", "goals.user_id"],
+            ondelete="SET NULL",
+            name="fk_pei_goal_user",
+        ),
+        ForeignKeyConstraint(
+            ["milestone_id", "goal_id", "user_id"],
+            ["goal_milestones.id", "goal_milestones.goal_id", "goal_milestones.user_id"],
+            ondelete="SET NULL",
+            name="fk_pei_milestone_goal_user",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_id", "user_id"],
+            ["workflows.id", "workflows.user_id"],
+            ondelete="RESTRICT",
+            name="fk_pei_workflow_user",
+        ),
+        UniqueConstraint("id", "user_id", name="uq_pei_id_user"),
+        UniqueConstraint(
+            "id",
+            "planning_plan_item_id",
+            "planning_plan_id",
+            "user_id",
+            name="uq_pei_lineage_target",
+        ),
+        UniqueConstraint("retried_from_item_id", name="uq_pei_retried_from_item"),
+        UniqueConstraint(
+            "planning_plan_item_id",
+            "attempt_number",
+            name="uq_planning_exec_items_plan_item_attempt",
+        ),
+        CheckConstraint("attempt_number >= 1", name="ck_pei_attempt_number_positive"),
+        CheckConstraint(
+            "milestone_id IS NULL OR goal_id IS NOT NULL",
+            name="ck_pei_milestone_requires_goal",
+        ),
+        CheckConstraint(
+            "execution_status NOT IN ('CLAIMED', 'RUNNING', 'OUTCOME_UNCERTAIN', "
+            "'VERIFIED', 'RECONCILED') OR workflow_id IS NOT NULL",
+            name="ck_pei_claimed_requires_workflow",
+        ),
+        CheckConstraint(
+            "(retried_from_item_id IS NULL AND attempt_number = 1) "
+            "OR (retried_from_item_id IS NOT NULL AND attempt_number > 1)",
+            name="ck_pei_retry_attempt_match",
+        ),
+        CheckConstraint(
+            "execution_status IN ('PENDING_ELIGIBILITY', 'BLOCKED', 'SKIPPED', "
+            "'WORKFLOW_CREATED', 'AWAITING_APPROVAL', 'READY', 'CLAIMED', 'RUNNING', "
+            "'OUTCOME_UNCERTAIN', 'VERIFIED', 'FAILED', 'CANCELLED', 'RECONCILED')",
+            name="ck_pei_status",
+        ),
+        CheckConstraint(
+            "execution_outcome IN ('NOT_STARTED', 'NOT_EXECUTED', 'DISPATCHED', "
+            "'EXECUTED', 'UNCERTAIN')",
+            name="ck_pei_execution_outcome",
+        ),
+        CheckConstraint(
+            "verification_outcome IN ('NOT_RUN', 'PASSED', 'FAILED')",
+            name="ck_pei_verification_outcome",
+        ),
+        CheckConstraint(
+            "retry_eligible = (execution_status = 'FAILED' "
+            "AND execution_outcome = 'NOT_EXECUTED')",
+            name="ck_pei_retry_safety",
+        ),
+        CheckConstraint(
+            "(execution_status IN ('PENDING_ELIGIBILITY', 'BLOCKED', 'SKIPPED', "
+            "'WORKFLOW_CREATED', 'AWAITING_APPROVAL', 'READY', 'CANCELLED', 'CLAIMED') "
+            "AND execution_outcome = 'NOT_STARTED' AND verification_outcome = 'NOT_RUN') "
+            "OR (execution_status = 'RUNNING' AND execution_outcome = 'DISPATCHED' "
+            "AND verification_outcome = 'NOT_RUN') "
+            "OR (execution_status = 'OUTCOME_UNCERTAIN' AND execution_outcome = 'UNCERTAIN' "
+            "AND verification_outcome = 'NOT_RUN') "
+            "OR (execution_status IN ('VERIFIED', 'RECONCILED') "
+            "AND execution_outcome = 'EXECUTED' AND verification_outcome = 'PASSED') "
+            "OR (execution_status = 'FAILED' AND execution_outcome = 'NOT_EXECUTED' "
+            "AND verification_outcome = 'NOT_RUN') "
+            "OR (execution_status = 'FAILED' AND execution_outcome = 'EXECUTED' "
+            "AND verification_outcome = 'FAILED')",
+            name="ck_pei_outcome_status_consistency",
+        ),
+        Index(
+            "uq_planning_exec_items_active_plan_item",
+            "planning_plan_item_id",
+            unique=True,
+            postgresql_where=text(
+                "execution_status NOT IN ('CANCELLED', 'FAILED', 'BLOCKED', 'SKIPPED')"
+            ),
+            sqlite_where=text(
+                "execution_status NOT IN ('CANCELLED', 'FAILED', 'BLOCKED', 'SKIPPED')"
+            ),
+        ),
+        Index(
+            "uq_planning_exec_items_workflow",
+            "workflow_id",
+            unique=True,
+            postgresql_where=text("workflow_id IS NOT NULL"),
+            sqlite_where=text("workflow_id IS NOT NULL"),
+        ),
+    )
+
+
+class PlanningExecutionResolution(Base):
+    """Append-only resolution history for OUTCOME_UNCERTAIN execution items."""
+
+    __tablename__ = "planning_execution_resolutions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    execution_item_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    sequence_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    resolution_outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    evidence_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    proof_ref: Mapped[str] = mapped_column(String(256), nullable=False)
+    evidence_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    actor_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    supersedes_resolution_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    supersession_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    execution_item: Mapped["PlanningExecutionItem"] = relationship(
+        back_populates="resolutions",
+        foreign_keys=[execution_item_id],
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["execution_item_id", "user_id"],
+            ["planning_execution_items.id", "planning_execution_items.user_id"],
+            ondelete="RESTRICT",
+            name="fk_per_item_user",
+        ),
+        UniqueConstraint("id", "execution_item_id", "user_id", name="uq_per_id_item_user"),
+        ForeignKeyConstraint(
+            ["supersedes_resolution_id", "execution_item_id", "user_id"],
+            [
+                "planning_execution_resolutions.id",
+                "planning_execution_resolutions.execution_item_id",
+                "planning_execution_resolutions.user_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_per_supersedes",
+        ),
+        UniqueConstraint("supersedes_resolution_id", name="uq_per_supersedes"),
+        UniqueConstraint("execution_item_id", "sequence_number", name="uq_per_item_seq"),
+        CheckConstraint("sequence_number >= 1", name="ck_per_sequence_positive"),
+        CheckConstraint(
+            "resolution_outcome IN ('STILL_UNKNOWN', 'CONFIRMED_NOT_EXECUTED', "
+            "'CONFIRMED_EXECUTED')",
+            name="ck_per_resolution_outcome",
+        ),
+        CheckConstraint(
+            "(supersedes_resolution_id IS NULL AND sequence_number = 1) "
+            "OR (supersedes_resolution_id IS NOT NULL AND sequence_number > 1 "
+            "AND supersession_reason IS NOT NULL)",
+            name="ck_per_supersession_consistency",
+        ),
     )

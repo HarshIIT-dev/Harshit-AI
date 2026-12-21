@@ -94,7 +94,7 @@
 - `CLAIMED` becomes retryable **only** when `0` `ExecutionRecord`s exist (`trg_pei_state_tuple_guard` + `trg_er_serialize_with_pei`).
 - `RUNNING / DISPATCHED` **always** transitions to `OUTCOME_UNCERTAIN / UNCERTAIN` (`retry_eligible = false`) on recovery.
 - `OUTCOME_UNCERTAIN` remains non-retryable until evidence-backed `resolve-uncertain`.
-- A stale runner cannot overwrite recovery decisions or claim work because `Tx3`, `Tx4a_start`, and `Tx_chunk_end` check `active_chunk_token = :expected_token AND chunk_owner_id = :runner_id AND chunk_lease_expires_at > now()` under `Batch FOR UPDATE`, and `Tx4b_finish` never uses `RUNNING -> VERIFIED` once an item is `OUTCOME_UNCERTAIN` (see [PHASE_6D_3_FINAL_TX4_DISPATCH_AND_RECOVERY_AUDIT.md](PHASE_6D_3_FINAL_TX4_DISPATCH_AND_RECOVERY_AUDIT.md)).
+- A stale runner cannot overwrite recovery decisions or claim work because `Tx3`, `Tx4a_start`, `Tx4b_finish`, and `Tx_chunk_end` all require `active_chunk_token = :expected_token AND chunk_owner_id = :runner_id AND chunk_lease_expires_at > now()` under `Batch FOR UPDATE` (matching token/owner never overrides lease expiry; see [PHASE_6D_3_FINAL_TX4_DISPATCH_AND_RECOVERY_AUDIT.md](PHASE_6D_3_FINAL_TX4_DISPATCH_AND_RECOVERY_AUDIT.md) and [PHASE_6D_3_FINAL_TX4B_LEASE_EXPIRY_CLOSURE.md](PHASE_6D_3_FINAL_TX4B_LEASE_EXPIRY_CLOSURE.md)).
 
 ---
 
