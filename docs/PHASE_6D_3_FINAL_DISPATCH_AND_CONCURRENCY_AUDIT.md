@@ -9,6 +9,8 @@
 
 ### 1.1 `planning_execution_batches` Chunk-Concurrency Lease Column
 Added `active_chunk_token UUID NULL` to `planning_execution_batches` so concurrent `POST .../run` requests cannot overlap chunks on the same `RUNNING` batch.
+### 1.1 `planning_execution_batches` Chunk-Concurrency Lease Columns
+Added `active_chunk_token UUID NULL`, `chunk_owner_id VARCHAR(128) NULL`, `chunk_lease_acquired_at TIMESTAMPTZ NULL`, and `chunk_lease_expires_at TIMESTAMPTZ NULL` (with `ck_peb_chunk_lease_consistency` and `ck_peb_terminal_no_lease`) to `planning_execution_batches` so concurrent `POST .../run` requests cannot overlap chunks and crashed leases recover deterministically. (See [PHASE_6D_3_FINAL_BATCH_LIFECYCLE_AND_LEASE_AUDIT.md](PHASE_6D_3_FINAL_BATCH_LIFECYCLE_AND_LEASE_AUDIT.md) for the full lease protocol.)
 
 ### 1.2 Corrected `fn_pei_initial_state_guard()` (Null-Safe `IS DISTINCT FROM`)
 ```sql

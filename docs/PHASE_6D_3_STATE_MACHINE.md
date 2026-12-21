@@ -19,17 +19,22 @@
 
 ## 2. Execution Batch State Transitions (Complete Table)
 
-**Universal Terminal-State Invariant:** Every transition into a terminal/final batch state (`SUCCEEDED`, `FAILED`, `CANCELLED`, `SUPERSEDED_BLOCKED`, `EXPIRED`, `PARTIAL_SUCCESS`) requires **zero** items in `CLAIMED`, `RUNNING`, or `OUTCOME_UNCERTAIN`.
+**Universal Terminal-State Invariant:** Every transition into a terminal batch state (`SUCCEEDED`, `FAILED`, `CANCELLED`, `SUPERSEDED_BLOCKED`, `EXPIRED`, `PARTIAL_SUCCESS`) requires **zero** items in `CLAIMED`, `RUNNING`, or `OUTCOME_UNCERTAIN`, and `active_chunk_token IS NULL`.
 
-| Current Status | Allowed Target Statuses | Trigger / Guard | Execution-Final? |
+- **`PARTIAL_SUCCESS` (Terminal):** Some work completed (`VERIFIED`/`RECONCILED`) and some work was unsuccessful, skipped, or cancelled. Cannot return to `RUNNING` or claim further items; any retry/continuation must create a new batch (`retry_of_batch_id`). Permits separate, idempotent evidence reconciliation (`VERIFIED -> RECONCILED`) without changing batch status.
+- **`FAILED` (Terminal):** Zero successfully completed work and at least one unsuccessful/failed outcome.
+- **`CANCELLED` (Terminal):** Cancelled without any executed work (`0` `VERIFIED`/`RECONCILED`/`EXECUTED` items).
+- **`CANCELLING` (Non-Terminal):** Transitional state while already-claimed, dispatched, or uncertain work is still being settled; cannot exit until `0` `CLAIMED`/`RUNNING`/`OUTCOME_UNCERTAIN` items remain.
+
+| Current Status | Allowed Target Statuses | Trigger / Guard | Terminal? |
 | --- | --- | --- | :---: |
 | `PREPARED` | `AWAITING_AUTHORIZATION`, `AUTHORIZED`, `CANCELLED`, `SUPERSEDED_BLOCKED`, `EXPIRED` | `AUTHORIZED` directly if all eligible items are `A0`/`A1`; `CANCELLED` only if 0 items `CLAIMED`/`RUNNING`/`OUTCOME_UNCERTAIN`/`VERIFIED`/`RECONCILED` | No |
 | `AWAITING_AUTHORIZATION` | `AUTHORIZED`, `CANCELLED`, `SUPERSEDED_BLOCKED`, `EXPIRED` | All required `A2` `ApprovalRequest`s `APPROVED` | No |
-| `AUTHORIZED` | `RUNNING`, `CANCELLED`, `SUPERSEDED_BLOCKED`, `EXPIRED` | Explicit user `run()` after `_lock_input_fence()` + freshness revalidation | No |
-| `RUNNING` | `RUNNING` (inter-chunk), `SUCCEEDED`, `PARTIAL_SUCCESS`, `FAILED`, `CANCELLING`, `CANCELLED` | Bounded synchronous chunks (`max_items` cap & chunk duration budget); stays `RUNNING` between explicit `run()` chunks with zero DB locks held; `CANCELLED` directly **only** if `0` items are `CLAIMED`, `RUNNING`, `OUTCOME_UNCERTAIN`, `VERIFIED`, `RECONCILED`, or `execution_outcome = 'EXECUTED'`; otherwise `RUNNING -> CANCELLING` | No |
+| `AUTHORIZED` | `RUNNING`, `CANCELLED`, `SUPERSEDED_BLOCKED`, `EXPIRED` | Explicit user `run()` after `_lock_input_fence()` + freshness revalidation + chunk-lease acquisition | No |
+| `RUNNING` | `RUNNING` (inter-chunk), `SUCCEEDED`, `PARTIAL_SUCCESS`, `FAILED`, `CANCELLING`, `CANCELLED` | Bounded synchronous chunks (`max_items` cap & chunk duration budget) governed by fenced chunk lease (`active_chunk_token`, `chunk_owner_id`, `chunk_lease_acquired_at`, `chunk_lease_expires_at`); stays `RUNNING` between explicit `run()` chunks with lease cleared and zero DB locks held; `CANCELLED` directly **only** if `0` items are `CLAIMED`, `RUNNING`, `OUTCOME_UNCERTAIN`, `VERIFIED`, `RECONCILED`, or `execution_outcome = 'EXECUTED'`; otherwise `RUNNING -> CANCELLING` | No |
 | `CANCELLING` | `CANCELLED`, `PARTIAL_SUCCESS`, `FAILED` | Stops scheduling new items, cancels unstarted items, revokes unconsumed approvals, preserves `VERIFIED`/`RECONCILED`. Exits `CANCELLING` **only** once `0` items remain `CLAIMED`/`RUNNING`/`OUTCOME_UNCERTAIN`: -> `PARTIAL_SUCCESS` if >=1 `VERIFIED`/`RECONCILED`; -> `FAILED` if 0 `VERIFIED`/`RECONCILED` and >=1 item has `execution_outcome = 'EXECUTED'`; -> `CANCELLED` only if 0 items executed or remain uncertain. | No |
-| `PARTIAL_SUCCESS` | *(none — execution-final)* | **Execution-final result:** no more items in this batch will execute and historical counters are immutable. Permits separate, idempotent evidence reconciliation (`VERIFIED -> RECONCILED`) without changing batch status. Retries **always** create a new linked batch (`retry_of_batch_id`). | **Yes (Execution-Final)** |
-| `SUCCEEDED`, `FAILED`, `CANCELLED`, `SUPERSEDED_BLOCKED`, `EXPIRED` | *(none)* | Terminal batch states (`SUCCEEDED` permits separate idempotent evidence reconciliation of `VERIFIED` items) | **Yes** |
+| `PARTIAL_SUCCESS` | *(none — terminal)* | **Terminal batch result:** cannot return to `RUNNING` or claim further items; historical counters are immutable. Permits separate, idempotent evidence reconciliation (`VERIFIED -> RECONCILED`) without changing batch status. Retries/continuations **always** create a new linked batch (`retry_of_batch_id`). | **Yes** |
+| `SUCCEEDED`, `FAILED`, `CANCELLED`, `SUPERSEDED_BLOCKED`, `EXPIRED` | *(none — terminal)* | Terminal batch states (`SUCCEEDED` permits separate idempotent evidence reconciliation of `VERIFIED` items) | **Yes** |
 
 ---
 
@@ -37,8 +42,9 @@
 
 ### Explicit 4-Stage Tool Invocation Lifecycle
 1. **Invocation Not Started (`CLAIMED`, `execution_outcome = 'NOT_STARTED'`, no `ExecutionRecord`):** Committed in `Tx3` after fence + freshness checks, before any tool invocation.
-2. **Invocation Durably Dispatched (`RUNNING`, `execution_outcome = 'DISPATCHED'`, `ExecutionRecord.status = 'started'`):** `Tx4a_start` durably commits `ExecutionRecord(status='started')` and `execution_status = 'RUNNING'`, `execution_outcome = 'DISPATCHED'` **before** `tool_fn(args)` is called. Once committed, the system cannot safely assume the tool was not invoked even if a crash occurs before `tool_fn(args)` executes; recovery marks `OUTCOME_UNCERTAIN` (`execution_outcome = 'UNCERTAIN'`, `retry_eligible = false`).
-3. **Invocation Completed (`ExecutionRecord.status = 'succeeded'` or `'failed'`):**
+2. **Invocation Durably Dispatched (`RUNNING`, `execution_outcome = 'DISPATCHED'`, `ExecutionRecord.status = 'started'`):** `Tx4a_start` locks `fences -> plan -> batch -> item -> workflow`, revalidates freshness, `batch.status == 'RUNNING'`, active chunk lease (`active_chunk_token`, `chunk_owner_id`, `chunk_lease_expires_at > now()`), `item.execution_status == 'CLAIMED'`, workflow identity, and `0` conflicting `ExecutionRecord`s, then durably commits `ExecutionRecord(status='started')` and `execution_status = 'RUNNING'`, `execution_outcome = 'DISPATCHED'` **before** `tool_fn(args)` is called. If any check fails, `Tx4a_start` aborts without creating an `ExecutionRecord` or invoking `tool_fn(args)`. Once committed, the system cannot safely assume the tool was not invoked even if a crash occurs before `tool_fn(args)` executes; recovery marks `OUTCOME_UNCERTAIN` (`execution_outcome = 'UNCERTAIN'`, `retry_eligible = false`).
+3. **Invocation Completed (`ExecutionRecord.status = 'succeeded'` or `'failed'`, `Tx4b_finish`):**
+   - If `item.execution_status == 'OUTCOME_UNCERTAIN'` because `Tx_lease_recover` ran while `tool_fn` was in flight, ordinary `RUNNING -> VERIFIED` is **forbidden** (`trg_pei_state_tuple_guard`). `Tx4b_finish` never overwrites an existing `CONFIRMED_*` resolution; if unresolved (`NULL`/`STILL_UNKNOWN`) and trustworthy `REGISTERED_MOCK_TOOLS` `ExecutionRecord`/`VerificationRecord` evidence proves completion, it appends `CONFIRMED_EXECUTED` to `planning_execution_resolutions`; otherwise it retains `OUTCOME_UNCERTAIN / STILL_UNKNOWN` (`retry_eligible = false`).
    - `ExecutionRecord.status == 'failed'` does **not** automatically prove no side effect occurred; any failure after `Tx4a_start` defaults to `OUTCOME_UNCERTAIN` (`execution_outcome = 'UNCERTAIN'`) unless authoritative evidence proves non-execution.
    - For future external providers, a generic HTTP `404` or missing receipt is **not** proof of non-execution; an authoritative provider guarantee bound to the exact `idempotency_key` is required.
    - User acknowledgement alone can **never** resolve an uncertain operation as `CONFIRMED_NOT_EXECUTED`.

@@ -34,6 +34,9 @@ CREATE TABLE planning_execution_batches (
     retry_of_batch_id UUID NULL,
     status VARCHAR(32) NOT NULL,
     active_chunk_token UUID NULL,
+    chunk_owner_id VARCHAR(128) NULL,
+    chunk_lease_acquired_at TIMESTAMPTZ NULL,
+    chunk_lease_expires_at TIMESTAMPTZ NULL,
     idempotency_key VARCHAR(128) NOT NULL,
     total_items INTEGER NOT NULL CHECK (total_items >= 0),
     eligible_items INTEGER NOT NULL CHECK (eligible_items >= 0),
@@ -52,7 +55,18 @@ CREATE TABLE planning_execution_batches (
         'PREPARED', 'AWAITING_AUTHORIZATION', 'AUTHORIZED', 'RUNNING',
         'CANCELLING', 'PARTIAL_SUCCESS', 'SUCCEEDED', 'FAILED',
         'CANCELLED', 'SUPERSEDED_BLOCKED', 'EXPIRED'
-    ))
+    )),
+    CONSTRAINT ck_peb_chunk_lease_consistency CHECK (
+        (active_chunk_token IS NULL AND chunk_owner_id IS NULL
+         AND chunk_lease_acquired_at IS NULL AND chunk_lease_expires_at IS NULL)
+        OR (active_chunk_token IS NOT NULL AND chunk_owner_id IS NOT NULL
+            AND chunk_lease_acquired_at IS NOT NULL AND chunk_lease_expires_at IS NOT NULL
+            AND chunk_lease_expires_at > chunk_lease_acquired_at)
+    ),
+    CONSTRAINT ck_peb_terminal_no_lease CHECK (
+        status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'SUPERSEDED_BLOCKED', 'EXPIRED', 'PARTIAL_SUCCESS')
+        OR active_chunk_token IS NULL
+    )
 );
 ```
 
