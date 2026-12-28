@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
+import threading
+import time
 import uuid
 from datetime import UTC, date, datetime, timedelta
 
@@ -11,15 +14,20 @@ from app.db.base import Base
 from app.db.models import (
     ApprovalRequest,
     AuditEvent,
+    ExecutionRecord,
     Goal,
     GoalMilestone,
     PlanningExecutionBatch,
     PlanningExecutionItem,
     PlanningPlan,
     PlanningPlanItem,
+    PlanStep,
     Task,
     User,
+    VerificationRecord,
 )
+from app.orchestration.executor import _MOCK_TOOL_REGISTRY
+from app.orchestration.policy import compute_step_payload_hash
 from app.services.planning_execution_errors import (
     ExecutionAuthorizationError,
     ExecutionConflictError,
@@ -339,6 +347,58 @@ def test_expired_lease_tx4b_fencing_recovery_and_resolution_rules() -> None:
         )
         assert item.retry_eligible is False
 
+        step = db.get(PlanStep, dispatch.plan_step_id)
+        assert step is not None
+        expected_hash = compute_step_payload_hash(step)
+        auth_ev = {
+            "execution_record_id": str(dispatch.execution_record_id),
+            "workflow_id": str(dispatch.workflow_id),
+            "plan_step_id": str(dispatch.plan_step_id),
+            "tool_name": dispatch.tool_name,
+            "attempt_number": dispatch.attempt_number,
+            "idempotency_key": dispatch.idempotency_key,
+            "input_payload_hash": expected_hash,
+        }
+
+        # S2.1-H01 negative tests: tampered evidence fields must fail closed
+        for bad_field, bad_val in (
+            ("workflow_id", str(uuid.uuid4())),
+            ("execution_record_id", str(uuid.uuid4())),
+            ("plan_step_id", str(uuid.uuid4())),
+            ("attempt_number", 99),
+            ("idempotency_key", "wrong-key"),
+            ("input_payload_hash", "0" * 64),
+        ):
+            tampered = {**auth_ev, bad_field: bad_val}
+            with pytest.raises(ExecutionValidationError):
+                resolve_uncertain_item(
+                    db,
+                    user=user,
+                    batch_id=batch.id,
+                    item_id=item.id,
+                    resolution_outcome="CONFIRMED_EXECUTED",
+                    evidence_type="mock_tool_execution_receipt",
+                    proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id}",
+                    evidence_json=tampered,
+                    verification_passed=False,
+                    supersession_reason="Tampered test",
+                )
+
+        # Missing/mismatched verification_record_id rejected when verification_passed=True
+        with pytest.raises(ExecutionValidationError):
+            resolve_uncertain_item(
+                db,
+                user=user,
+                batch_id=batch.id,
+                item_id=item.id,
+                resolution_outcome="CONFIRMED_EXECUTED",
+                evidence_type="mock_tool_execution_receipt",
+                proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id}",
+                evidence_json={**auth_ev, "verification_record_id": str(uuid.uuid4())},
+                verification_passed=True,
+                supersession_reason="Missing verification record",
+            )
+
         resolve_uncertain_item(
             db,
             user=user,
@@ -347,7 +407,7 @@ def test_expired_lease_tx4b_fencing_recovery_and_resolution_rules() -> None:
             resolution_outcome="CONFIRMED_EXECUTED",
             evidence_type="mock_tool_execution_receipt",
             proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id}",
-            evidence_json={"er": str(dispatch.execution_record_id)},
+            evidence_json=auth_ev,
             verification_passed=False,
             supersession_reason="Confirmed mock tool ran without verification pass.",
         )
@@ -409,3 +469,144 @@ def test_claimed_recovery_retry_and_batch_aggregation() -> None:
         db.commit()
         assert cancelled.status == "CANCELLED"
         assert aggregate_batch_status(db, batch=cancelled) == "CANCELLED"
+
+
+def test_bounded_tool_timeout_returns_without_waiting_for_blocked_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = threading.Event()
+
+    def _blocking_tool(_args: dict[str, object]) -> dict[str, object]:
+        gate.wait(timeout=3.0)
+        return {"tool": "research.mock_search", "mock": True}
+
+    monkeypatch.setitem(_MOCK_TOOL_REGISTRY, "research.mock_search", _blocking_tool)
+    started = time.monotonic()
+    out, err, timed_out = invoke_registered_mock_tool(
+        "research.mock_search", {"query": "block"}, timeout_seconds=0.15
+    )
+    elapsed = time.monotonic() - started
+    gate.set()
+    assert timed_out is True
+    assert out is None
+    assert err is not None and "timeout" in err.lower()
+    assert elapsed < 0.75
+
+
+def test_per_tool_verification_contracts_and_tx4b_identity_tampering() -> None:
+    _, factory = _make_sqlite_factory()
+    # 1. Valid output for all 4 registered mock tools
+    with factory() as db:
+        user, plan, items, _ = _seed_approved_plan(db, num_items=4)
+        batch = prepare_execution_batch(
+            db,
+            user=user,
+            proposal_id=plan.id,
+            idempotency_key="all-4-tools",
+            item_specs={
+                items[0].id: ExecutionStepSpec(
+                    tool_name="research.mock_search",
+                    required_capability="research.read",
+                    risk_class="A0",
+                    tool_args={"query": "ai"},
+                ),
+                items[1].id: ExecutionStepSpec(
+                    tool_name="workspace.mock_list",
+                    required_capability="workspace.read",
+                    risk_class="A0",
+                ),
+                items[2].id: ExecutionStepSpec(
+                    tool_name="task.mock_create_or_update",
+                    required_capability="task.write_internal",
+                    risk_class="A1",
+                    tool_args={"title": "Write tests"},
+                ),
+                items[3].id: ExecutionStepSpec(
+                    tool_name="artifact.mock_create",
+                    required_capability="artifact.write_internal",
+                    risk_class="A1",
+                    tool_args={"title": "Spec", "kind": "markdown"},
+                ),
+            },
+        )
+        db.commit()
+
+    res = run_execution_chunk(factory, user=user, batch_id=batch.id, runner_id="r-all", max_items=4)
+    assert res.batch_status == "SUCCEEDED"
+    assert all(outcome == "verified" for _, outcome in res.item_outcomes)
+
+    # 2. Malformed / contract-violating outputs fail verification even when mock=True
+    bad_outputs: list[dict[str, object]] = [
+        {"tool": "workspace.mock_list", "mock": True, "results": [{"title": "x", "snippet": "y"}]},
+        {"tool": "research.mock_search", "mock": True},
+        {"tool": "research.mock_search", "mock": True, "query": "q", "results": "not-a-list"},
+        {"tool": "research.mock_search", "mock": True, "query": "q", "results": []},
+    ]
+    for idx, bad_out in enumerate(bad_outputs):
+        with factory() as db:
+            u, p, _, _ = _seed_approved_plan(db, num_items=1)
+            b = prepare_execution_batch(db, user=u, proposal_id=p.id, idempotency_key=f"bad-{idx}")
+            db.commit()
+        tok = uuid.uuid4()
+        iid = claim_next_ready_item(factory, user=u, batch_id=b.id, chunk_token=tok, runner_id="r1")
+        assert iid is not None
+        disp = start_dispatched_item(
+            factory, user=u, batch_id=b.id, item_id=iid, chunk_token=tok, runner_id="r1"
+        )
+        fin = finish_dispatched_item(
+            factory,
+            user=u,
+            batch_id=b.id,
+            dispatch=disp,
+            chunk_token=tok,
+            runner_id="r1",
+            tool_output=bad_out,
+            tool_error=None,
+        )
+        assert fin == "failed"
+        with factory() as db:
+            it = db.get(PlanningExecutionItem, iid)
+            assert it is not None
+            assert it.execution_status == "FAILED"
+            assert it.verification_outcome == "FAILED"
+            assert it.retry_eligible is False
+            vr = db.scalar(select(VerificationRecord).where(VerificationRecord.workflow_id == disp.workflow_id))
+            assert vr is not None and vr.status == "failed"
+
+    # 3. S2.1-M02: Tx4b_finish fails closed on any tampered identity field
+    with factory() as db:
+        u2, p2, _, _ = _seed_approved_plan(db, num_items=1)
+        b2 = prepare_execution_batch(db, user=u2, proposal_id=p2.id, idempotency_key="m02")
+        db.commit()
+    tok2 = uuid.uuid4()
+    iid2 = claim_next_ready_item(factory, user=u2, batch_id=b2.id, chunk_token=tok2, runner_id="r2")
+    assert iid2 is not None
+    disp2 = start_dispatched_item(
+        factory, user=u2, batch_id=b2.id, item_id=iid2, chunk_token=tok2, runner_id="r2"
+    )
+    for field, bad_val in (
+        ("execution_record_id", uuid.uuid4()),
+        ("plan_id", uuid.uuid4()),
+        ("plan_step_id", uuid.uuid4()),
+        ("tool_name", "workspace.mock_list"),
+        ("attempt_number", 99),
+        ("idempotency_key", "tampered-key"),
+        ("input_payload_hash", "f" * 64),
+    ):
+        tampered_disp = dataclasses.replace(disp2, **{field: bad_val})
+        with pytest.raises(ExecutionConflictError):
+            finish_dispatched_item(
+                factory,
+                user=u2,
+                batch_id=b2.id,
+                dispatch=tampered_disp,
+                chunk_token=tok2,
+                runner_id="r2",
+                tool_output={"tool": "research.mock_search", "mock": True, "query": "", "results": [{"title": "a", "snippet": "b"}]},
+                tool_error=None,
+            )
+    with factory() as db:
+        it2 = db.get(PlanningExecutionItem, iid2)
+        assert it2 is not None and it2.execution_status == "RUNNING"
+        er2 = db.get(ExecutionRecord, disp2.execution_record_id)
+        assert er2 is not None and er2.status == "started"

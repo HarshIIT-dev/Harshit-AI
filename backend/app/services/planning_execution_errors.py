@@ -81,10 +81,12 @@ class DispatchedStepContext:
 
     item_id: uuid.UUID
     workflow_id: uuid.UUID
+    plan_id: uuid.UUID
     plan_step_id: uuid.UUID
     execution_record_id: uuid.UUID
     attempt_number: int
     idempotency_key: str
+    input_payload_hash: str
     tool_name: str
     tool_args: dict[str, Any]
     expected_output: str

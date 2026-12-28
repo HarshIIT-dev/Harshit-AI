@@ -456,6 +456,18 @@ def resolve_execution_approval(
     """
     _lock_input_fence(db, user_id=user.id)
 
+    plan_id_for_batch = db.scalar(
+        select(PlanningExecutionBatch.planning_plan_id).where(
+            PlanningExecutionBatch.id == batch_id,
+            PlanningExecutionBatch.user_id == user.id,
+        )
+    )
+    if plan_id_for_batch is None:
+        raise ExecutionNotFoundError("Execution batch not found.")
+
+    now = datetime.now(UTC)
+    plan = _require_fresh_approved_plan(db, user=user, proposal_id=plan_id_for_batch, now=now)
+
     batch_stmt = select(PlanningExecutionBatch).where(
         PlanningExecutionBatch.id == batch_id,
         PlanningExecutionBatch.user_id == user.id,
@@ -466,8 +478,6 @@ def resolve_execution_approval(
     if batch is None:
         raise ExecutionNotFoundError("Execution batch not found.")
 
-    now = datetime.now(UTC)
-    plan = _require_fresh_approved_plan(db, user=user, proposal_id=batch.planning_plan_id, now=now)
     if plan.source_state_hash != batch.source_state_hash:
         raise ExecutionConflictError("Planning source changed since batch preparation.")
 
@@ -475,6 +485,35 @@ def resolve_execution_approval(
         raise ExecutionConflictError(
             f"Cannot resolve approval for batch in status '{batch.status}'."
         )
+
+    approval_lookup = db.scalar(
+        select(ApprovalRequest.workflow_id).where(
+            ApprovalRequest.id == approval_id,
+            ApprovalRequest.user_id == user.id,
+        )
+    )
+    if approval_lookup is None:
+        raise ExecutionNotFoundError("Approval request not found.")
+
+    item_stmt = select(PlanningExecutionItem).where(
+        PlanningExecutionItem.batch_id == batch.id,
+        PlanningExecutionItem.user_id == user.id,
+        PlanningExecutionItem.workflow_id == approval_lookup,
+    )
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        item_stmt = item_stmt.with_for_update()
+    item = db.scalar(item_stmt)
+    if item is None:
+        raise ExecutionNotFoundError("Approval request is not associated with this batch.")
+
+    wf_stmt = select(Workflow).where(
+        Workflow.id == approval_lookup, Workflow.user_id == user.id
+    )
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        wf_stmt = wf_stmt.with_for_update()
+    workflow = db.scalar(wf_stmt)
+    if workflow is None:
+        raise ExecutionNotFoundError("Associated workflow not found.")
 
     approval_stmt = select(ApprovalRequest).where(
         ApprovalRequest.id == approval_id,
@@ -485,26 +524,6 @@ def resolve_execution_approval(
     approval = db.scalar(approval_stmt)
     if approval is None:
         raise ExecutionNotFoundError("Approval request not found.")
-
-    item_stmt = select(PlanningExecutionItem).where(
-        PlanningExecutionItem.batch_id == batch.id,
-        PlanningExecutionItem.user_id == user.id,
-        PlanningExecutionItem.workflow_id == approval.workflow_id,
-    )
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        item_stmt = item_stmt.with_for_update()
-    item = db.scalar(item_stmt)
-    if item is None:
-        raise ExecutionNotFoundError("Approval request is not associated with this batch.")
-
-    wf_stmt = select(Workflow).where(
-        Workflow.id == approval.workflow_id, Workflow.user_id == user.id
-    )
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        wf_stmt = wf_stmt.with_for_update()
-    workflow = db.scalar(wf_stmt)
-    if workflow is None:
-        raise ExecutionNotFoundError("Associated workflow not found.")
 
     try:
         resolved = resolve_approval(
@@ -568,6 +587,18 @@ def create_retry_batch(
 
     _lock_input_fence(db, user_id=user.id)
 
+    plan_id_for_batch = db.scalar(
+        select(PlanningExecutionBatch.planning_plan_id).where(
+            PlanningExecutionBatch.id == batch_id,
+            PlanningExecutionBatch.user_id == user.id,
+        )
+    )
+    if plan_id_for_batch is None:
+        raise ExecutionNotFoundError("Source execution batch not found.")
+
+    now = datetime.now(UTC)
+    plan = _require_fresh_approved_plan(db, user=user, proposal_id=plan_id_for_batch, now=now)
+
     src_batch_stmt = select(PlanningExecutionBatch).where(
         PlanningExecutionBatch.id == batch_id,
         PlanningExecutionBatch.user_id == user.id,
@@ -578,10 +609,6 @@ def create_retry_batch(
     if src_batch is None:
         raise ExecutionNotFoundError("Source execution batch not found.")
 
-    now = datetime.now(UTC)
-    plan = _require_fresh_approved_plan(
-        db, user=user, proposal_id=src_batch.planning_plan_id, now=now
-    )
     if plan.source_state_hash != src_batch.source_state_hash:
         raise ExecutionConflictError("Planning source changed; cannot retry against stale plan.")
 

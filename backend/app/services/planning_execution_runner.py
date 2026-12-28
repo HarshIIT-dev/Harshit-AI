@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -26,7 +27,11 @@ from app.db.models import (
 from app.orchestration.approvals import ApprovalValidationError, verify_and_consume_approval
 from app.orchestration.executor import _MOCK_TOOL_REGISTRY
 from app.orchestration.plan_validator import REGISTERED_MOCK_TOOLS, TOOL_MANIFESTS
-from app.orchestration.policy import evaluate_step_policy, validate_approval_for_step
+from app.orchestration.policy import (
+    compute_step_payload_hash,
+    evaluate_step_policy,
+    validate_approval_for_step,
+)
 from app.orchestration.state_machine import WorkflowState, transition_workflow
 from app.services.audit import record_audit_event
 from app.services.planning_execution_errors import (
@@ -67,6 +72,11 @@ def invoke_registered_mock_tool(
 ) -> tuple[dict[str, Any] | None, str | None, bool]:
     """Execute a registered mock tool completely outside any database session or lock.
 
+    Uses ThreadPoolExecutor.shutdown(wait=False, cancel_futures=True) on timeout so control
+    returns within timeout_seconds + bounded tolerance. Note: Python threads cannot be
+    forcibly killed if blocked in a synchronous call; lease fencing on Tx4b_finish prevents
+    any late-completing thread from persisting completion after timeout/recovery.
+
     Returns (output_json, error_message, timed_out).
     """
     if tool_name not in REGISTERED_MOCK_TOOLS or tool_name not in TOOL_MANIFESTS:
@@ -80,15 +90,135 @@ def invoke_registered_mock_tool(
     if args.get("simulate_timeout"):
         return None, f"Tool '{tool_name}' exceeded {timeout_seconds}s timeout.", True
 
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(tool_fn, dict(args))
     try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(tool_fn, dict(args))
-            output = future.result(timeout=timeout_seconds)
+        output = future.result(timeout=timeout_seconds)
+        pool.shutdown(wait=False, cancel_futures=True)
         return output, None, False
     except FuturesTimeoutError:
+        future.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
         return None, f"Tool '{tool_name}' exceeded {timeout_seconds}s timeout.", True
     except Exception as exc:
+        pool.shutdown(wait=False, cancel_futures=True)
         return None, str(exc), False
+
+
+def _verify_mock_search_output(output: dict[str, Any]) -> tuple[bool, dict[str, Any], str | None]:
+    results = output.get("results")
+    valid_results = (
+        isinstance(results, list)
+        and len(results) >= 1
+        and all(
+            isinstance(r, dict)
+            and isinstance(r.get("title"), str)
+            and bool(r["title"].strip())
+            and isinstance(r.get("snippet"), str)
+            and bool(r["snippet"].strip())
+            for r in results
+        )
+    )
+    checks = {
+        "tool_match": output.get("tool") == "research.mock_search",
+        "mock_flag": output.get("mock") is True,
+        "query_str": isinstance(output.get("query"), str),
+        "valid_results": valid_results,
+    }
+    passed = all(checks.values())
+    reason = None if passed else f"research.mock_search contract check failed: {checks}"
+    return passed, checks, reason
+
+
+def _verify_workspace_list_output(
+    output: dict[str, Any],
+) -> tuple[bool, dict[str, Any], str | None]:
+    entries = output.get("entries")
+    valid_entries = isinstance(entries, list) and all(
+        isinstance(e, str) and bool(e.strip()) for e in entries
+    )
+    checks = {
+        "tool_match": output.get("tool") == "workspace.mock_list",
+        "mock_flag": output.get("mock") is True,
+        "valid_entries": valid_entries,
+    }
+    passed = all(checks.values())
+    reason = None if passed else f"workspace.mock_list contract check failed: {checks}"
+    return passed, checks, reason
+
+
+def _verify_task_create_output(output: dict[str, Any]) -> tuple[bool, dict[str, Any], str | None]:
+    title = output.get("title")
+    checks = {
+        "tool_match": output.get("tool") == "task.mock_create_or_update",
+        "mock_flag": output.get("mock") is True,
+        "title_nonempty": isinstance(title, str) and bool(title.strip()),
+        "applied_true": output.get("applied") is True,
+    }
+    passed = all(checks.values())
+    reason = None if passed else f"task.mock_create_or_update contract check failed: {checks}"
+    return passed, checks, reason
+
+
+def _verify_artifact_create_output(
+    output: dict[str, Any],
+) -> tuple[bool, dict[str, Any], str | None]:
+    title = output.get("title")
+    kind = output.get("kind")
+    checks = {
+        "tool_match": output.get("tool") == "artifact.mock_create",
+        "mock_flag": output.get("mock") is True,
+        "title_nonempty": isinstance(title, str) and bool(title.strip()),
+        "kind_nonempty": isinstance(kind, str) and bool(kind.strip()),
+        "created_true": output.get("created") is True,
+    }
+    passed = all(checks.values())
+    reason = None if passed else f"artifact.mock_create contract check failed: {checks}"
+    return passed, checks, reason
+
+
+_TOOL_VERIFIERS = {
+    "research.mock_search": _verify_mock_search_output,
+    "workspace.mock_list": _verify_workspace_list_output,
+    "task.mock_create_or_update": _verify_task_create_output,
+    "artifact.mock_create": _verify_artifact_create_output,
+}
+
+
+def _verify_registered_tool_output(
+    *,
+    tool_name: str,
+    tool_output: Any,
+    verification_criteria: str,
+) -> tuple[bool, dict[str, Any], str | None]:
+    """Deterministically verify registered mock tool output against its schema and criteria."""
+    if not isinstance(tool_output, dict):
+        return (
+            False,
+            {"is_dict": False},
+            f"Tool '{tool_name}' output must be a JSON object.",
+        )
+    if not verification_criteria.strip():
+        return (
+            False,
+            {"has_criteria": False},
+            "Step verification_criteria is empty.",
+        )
+    verifier = _TOOL_VERIFIERS.get(tool_name)
+    if verifier is None:
+        return (
+            False,
+            {"registered_verifier": False},
+            f"No deterministic verifier for tool '{tool_name}'.",
+        )
+    passed, checks, reason = verifier(tool_output)
+    evidence = {
+        "tool": tool_name,
+        "criteria": verification_criteria,
+        "checks": checks,
+        "output": tool_output,
+    }
+    return passed, evidence, reason
 
 
 def aggregate_batch_status(
@@ -158,6 +288,25 @@ def claim_next_ready_item(
     try:
         _lock_input_fence(db, user_id=user.id)
 
+        plan_id_for_batch = db.scalar(
+            select(PlanningExecutionBatch.planning_plan_id).where(
+                PlanningExecutionBatch.id == batch_id,
+                PlanningExecutionBatch.user_id == user.id,
+            )
+        )
+        if plan_id_for_batch is None:
+            raise ExecutionNotFoundError("Execution batch not found.")
+
+        now = datetime.now(UTC)
+        try:
+            plan = _require_fresh_approved_plan(
+                db, user=user, proposal_id=plan_id_for_batch, now=now
+            )
+            stale_mid_batch = False
+        except ExecutionConflictError:
+            plan = None
+            stale_mid_batch = True
+
         batch_stmt = select(PlanningExecutionBatch).where(
             PlanningExecutionBatch.id == batch_id,
             PlanningExecutionBatch.user_id == user.id,
@@ -168,6 +317,9 @@ def claim_next_ready_item(
         if batch is None:
             raise ExecutionNotFoundError("Execution batch not found.")
 
+        if plan is not None and plan.source_state_hash != batch.source_state_hash:
+            stale_mid_batch = True
+
         if batch.status in TERMINAL_BATCH_STATES or batch.status == "CANCELLING":
             raise ExecutionConflictError(
                 f"Cannot claim items for batch in status '{batch.status}'."
@@ -177,7 +329,6 @@ def claim_next_ready_item(
                 f"Batch must be AUTHORIZED or RUNNING to claim items (status={batch.status})."
             )
 
-        now = datetime.now(UTC)
         if batch.active_chunk_token is None:
             batch.active_chunk_token = chunk_token
             batch.chunk_owner_id = runner_id
@@ -196,14 +347,6 @@ def claim_next_ready_item(
                     "Batch chunk lease is held by another runner or has expired."
                 )
             batch.chunk_lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
-
-        try:
-            plan = _require_fresh_approved_plan(
-                db, user=user, proposal_id=batch.planning_plan_id, now=now
-            )
-            stale_mid_batch = plan.source_state_hash != batch.source_state_hash
-        except ExecutionConflictError:
-            stale_mid_batch = True
 
         items_stmt = (
             select(PlanningExecutionItem)
@@ -327,6 +470,18 @@ def start_dispatched_item(
     try:
         _lock_input_fence(db, user_id=user.id)
 
+        plan_id_for_batch = db.scalar(
+            select(PlanningExecutionBatch.planning_plan_id).where(
+                PlanningExecutionBatch.id == batch_id,
+                PlanningExecutionBatch.user_id == user.id,
+            )
+        )
+        if plan_id_for_batch is None:
+            raise ExecutionNotFoundError("Execution batch not found.")
+
+        now = datetime.now(UTC)
+        plan = _require_fresh_approved_plan(db, user=user, proposal_id=plan_id_for_batch, now=now)
+
         batch_stmt = select(PlanningExecutionBatch).where(
             PlanningExecutionBatch.id == batch_id,
             PlanningExecutionBatch.user_id == user.id,
@@ -337,10 +492,6 @@ def start_dispatched_item(
         if batch is None:
             raise ExecutionNotFoundError("Execution batch not found.")
 
-        now = datetime.now(UTC)
-        plan = _require_fresh_approved_plan(
-            db, user=user, proposal_id=batch.planning_plan_id, now=now
-        )
         if plan.source_state_hash != batch.source_state_hash:
             raise ExecutionConflictError("Planning source changed before Tx4a_start.")
 
@@ -425,15 +576,16 @@ def start_dispatched_item(
         step.status = "running"
 
         idem_key = f"{workflow.id}:{step.id}:attempt:{item.attempt_number}"
+        payload_hash = compute_step_payload_hash(step)
         record = ExecutionRecord(
             id=uuid.uuid4(),
             workflow_id=workflow.id,
             plan_id=exec_plan.id,
             plan_step_id=step.id,
-            attempt_number=1,
+            attempt_number=item.attempt_number,
             idempotency_key=idem_key,
             tool_name=step.tool_name,
-            input_payload_hash=f"{item.id}:{item.attempt_number}",
+            input_payload_hash=payload_hash,
             status="started",
         )
         db.add(record)
@@ -449,10 +601,12 @@ def start_dispatched_item(
         return DispatchedStepContext(
             item_id=item.id,
             workflow_id=workflow.id,
+            plan_id=exec_plan.id,
             plan_step_id=step.id,
             execution_record_id=record.id,
             attempt_number=item.attempt_number,
             idempotency_key=idem_key,
+            input_payload_hash=payload_hash,
             tool_name=step.tool_name,
             tool_args=dict(step.tool_args_json or {}),
             expected_output=step.expected_output,
@@ -521,6 +675,7 @@ def finish_dispatched_item(
             or batch.chunk_owner_id != runner_id
             or exp <= now
             or item.execution_status != "RUNNING"
+            or item.execution_outcome != "DISPATCHED"
             or workflow is None
             or item.workflow_id != workflow.id
         ):
@@ -528,10 +683,32 @@ def finish_dispatched_item(
             return "fenced_expired"
 
         record = db.get(ExecutionRecord, dispatch.execution_record_id)
+        exec_plan = db.scalar(select(Plan).where(Plan.workflow_id == workflow.id))
         step = db.get(PlanStep, dispatch.plan_step_id)
-        if record is None or record.workflow_id != workflow.id or step is None:
+        if (
+            record is None
+            or exec_plan is None
+            or step is None
+            or record.id != dispatch.execution_record_id
+            or record.workflow_id != dispatch.workflow_id
+            or record.workflow_id != workflow.id
+            or record.plan_id != dispatch.plan_id
+            or record.plan_id != exec_plan.id
+            or record.plan_step_id != dispatch.plan_step_id
+            or step.plan_id != exec_plan.id
+            or record.tool_name != dispatch.tool_name
+            or record.tool_name != step.tool_name
+            or record.attempt_number != dispatch.attempt_number
+            or record.attempt_number != item.attempt_number
+            or record.idempotency_key != dispatch.idempotency_key
+            or record.input_payload_hash != dispatch.input_payload_hash
+            or record.input_payload_hash != compute_step_payload_hash(step)
+            or record.status != "started"
+        ):
             db.rollback()
-            return "fenced_expired"
+            raise ExecutionConflictError(
+                "Tx4b_finish failed closed: execution identity or record mismatch."
+            )
 
         if timed_out or tool_error is not None or tool_output is None:
             record.status = "timed_out" if timed_out else "failed"
@@ -573,10 +750,10 @@ def finish_dispatched_item(
             db.commit()
             return "failed"
 
-        passed = (
-            isinstance(tool_output, dict)
-            and tool_output.get("mock") is True
-            and tool_output.get("tool") == dispatch.tool_name
+        passed, ver_evidence, ver_failure = _verify_registered_tool_output(
+            tool_name=dispatch.tool_name,
+            tool_output=tool_output,
+            verification_criteria=dispatch.verification_criteria,
         )
         record.status = "succeeded"
         record.output_json = tool_output
@@ -594,12 +771,10 @@ def finish_dispatched_item(
             workflow_id=workflow.id,
             plan_step_id=step.id,
             expected_result=dispatch.expected_output,
-            actual_result=str(tool_output),
+            actual_result=json.dumps(tool_output, sort_keys=True),
             status="passed" if passed else "failed",
-            evidence_json=dict(tool_output),
-            failure_explanation=(
-                None if passed else "Tool output failed deterministic verification."
-            ),
+            evidence_json=ver_evidence,
+            failure_explanation=ver_failure,
         )
         db.add(ver_rec)
         db.flush()
@@ -827,41 +1002,128 @@ def resolve_uncertain_item(
             f"Item must be OUTCOME_UNCERTAIN to resolve (status={item.execution_status})."
         )
 
-    if resolution_outcome == "CONFIRMED_NOT_EXECUTED":
+    if resolution_outcome in ("CONFIRMED_NOT_EXECUTED", "CONFIRMED_EXECUTED"):
         if item.workflow_id is None:
             raise ExecutionValidationError("Item lacks workflow_id for evidence verification.")
-        er_exists = db.scalar(
-            select(ExecutionRecord.id).where(ExecutionRecord.workflow_id == item.workflow_id)
+        wf_stmt = select(Workflow).where(
+            Workflow.id == item.workflow_id,
+            Workflow.user_id == user.id,
         )
-        if er_exists is not None:
-            raise ExecutionValidationError(
-                "Cannot confirm non-execution: ExecutionRecord exists and no external "
-                "provider proof is available."
-            )
-    elif resolution_outcome == "CONFIRMED_EXECUTED":
-        if item.workflow_id is None or verification_passed is None:
-            raise ExecutionValidationError(
-                "CONFIRMED_EXECUTED requires workflow_id and explicit verification_passed."
-            )
-        er = db.scalar(
-            select(ExecutionRecord).where(ExecutionRecord.workflow_id == item.workflow_id)
+        if _is_pg(db):
+            wf_stmt = wf_stmt.with_for_update()
+        workflow = db.scalar(wf_stmt)
+        exec_plan = (
+            db.scalar(select(Plan).where(Plan.workflow_id == workflow.id))
+            if workflow is not None
+            else None
         )
-        if er is None:
-            raise ExecutionValidationError(
-                "Cannot confirm execution without an authoritative ExecutionRecord."
-            )
-        if verification_passed:
-            ver = db.scalar(
-                select(VerificationRecord).where(
-                    VerificationRecord.workflow_id == item.workflow_id,
-                    VerificationRecord.status == "passed",
-                )
-            )
-            if ver is None:
+        step = (
+            db.scalar(select(PlanStep).where(PlanStep.plan_id == exec_plan.id))
+            if exec_plan is not None
+            else None
+        )
+        if workflow is None or exec_plan is None or step is None:
+            raise ExecutionValidationError("Associated workflow, plan, or step not found.")
+
+        expected_idem_key = f"{workflow.id}:{step.id}:attempt:{item.attempt_number}"
+        expected_payload_hash = compute_step_payload_hash(step)
+
+        if resolution_outcome == "CONFIRMED_NOT_EXECUTED":
+            if (
+                evidence_json.get("workflow_id") != str(workflow.id)
+                or evidence_json.get("plan_step_id") != str(step.id)
+                or evidence_json.get("attempt_number") != item.attempt_number
+                or evidence_json.get("idempotency_key") != expected_idem_key
+            ):
                 raise ExecutionValidationError(
-                    "CONFIRMED_EXECUTED with verification_passed=True requires a passed "
-                    "VerificationRecord."
+                    "CONFIRMED_NOT_EXECUTED evidence must bind to exact workflow_id, "
+                    "plan_step_id, attempt_number, and idempotency_key."
                 )
+            conflicting_er = db.scalar(
+                select(ExecutionRecord.id).where(
+                    (ExecutionRecord.workflow_id == workflow.id)
+                    | (ExecutionRecord.plan_step_id == step.id)
+                    | (ExecutionRecord.idempotency_key == expected_idem_key)
+                )
+            )
+            if conflicting_er is not None:
+                raise ExecutionValidationError(
+                    "Cannot confirm non-execution: conflicting ExecutionRecord exists."
+                )
+        else:
+            if verification_passed is None:
+                raise ExecutionValidationError(
+                    "CONFIRMED_EXECUTED requires explicit verification_passed."
+                )
+            raw_er_id = evidence_json.get("execution_record_id")
+            if not isinstance(raw_er_id, str):
+                raise ExecutionValidationError(
+                    "CONFIRMED_EXECUTED requires execution_record_id in evidence_json."
+                )
+            try:
+                er_uuid = uuid.UUID(raw_er_id)
+            except ValueError as exc:
+                raise ExecutionValidationError("Invalid execution_record_id UUID.") from exc
+
+            er = db.get(ExecutionRecord, er_uuid)
+            if (
+                er is None
+                or er.workflow_id != workflow.id
+                or er.plan_id != exec_plan.id
+                or er.plan_step_id != step.id
+                or er.tool_name != step.tool_name
+                or er.attempt_number != item.attempt_number
+                or er.idempotency_key != expected_idem_key
+                or er.input_payload_hash != expected_payload_hash
+            ):
+                raise ExecutionValidationError(
+                    "Authoritative ExecutionRecord does not match item/workflow/step/attempt "
+                    "identity."
+                )
+            if (
+                evidence_json.get("workflow_id") != str(workflow.id)
+                or evidence_json.get("plan_step_id") != str(step.id)
+                or evidence_json.get("tool_name") != step.tool_name
+                or evidence_json.get("attempt_number") != item.attempt_number
+                or evidence_json.get("idempotency_key") != expected_idem_key
+                or evidence_json.get("input_payload_hash") != expected_payload_hash
+                or str(er.id) not in proof_ref
+            ):
+                raise ExecutionValidationError(
+                    "CONFIRMED_EXECUTED evidence_json/proof_ref failed authoritative record "
+                    "binding."
+                )
+            if verification_passed:
+                if er.status != "succeeded":
+                    raise ExecutionValidationError(
+                        "CONFIRMED_EXECUTED with verification_passed=True requires succeeded "
+                        "ExecutionRecord."
+                    )
+                raw_ver_id = evidence_json.get("verification_record_id")
+                if not isinstance(raw_ver_id, str):
+                    raise ExecutionValidationError(
+                        "CONFIRMED_EXECUTED with verification_passed=True requires "
+                        "verification_record_id."
+                    )
+                try:
+                    ver_uuid = uuid.UUID(raw_ver_id)
+                except ValueError as exc:
+                    raise ExecutionValidationError(
+                        "Invalid verification_record_id UUID."
+                    ) from exc
+                ver = db.get(VerificationRecord, ver_uuid)
+                if (
+                    ver is None
+                    or ver.workflow_id != workflow.id
+                    or ver.plan_step_id != step.id
+                    or ver.status != "passed"
+                    or er.verification_status != "passed"
+                    or _as_utc(ver.verified_at) < _as_utc(er.started_at)
+                    or str(ver.id) not in proof_ref
+                ):
+                    raise ExecutionValidationError(
+                        "Authoritative VerificationRecord does not match execution attempt."
+                    )
 
     prev = db.scalar(
         select(PlanningExecutionResolution)

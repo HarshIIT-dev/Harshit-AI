@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from app.core.security import hash_password
 from app.db.models import (
+    ExecutionRecord,
     Goal,
     GoalMilestone,
     PlanningExecutionBatch,
@@ -17,10 +18,12 @@ from app.db.models import (
     PlanningExecutionResolution,
     PlanningPlan,
     PlanningPlanItem,
+    PlanStep,
     Task,
     User,
     VerificationRecord,
 )
+from app.orchestration.policy import compute_step_payload_hash
 from app.services.planning_context import build_planning_context
 from app.services.planning_execution_errors import (
     ExecutionConflictError,
@@ -30,6 +33,7 @@ from app.services.planning_execution_errors import (
 )
 from app.services.planning_execution_prep import (
     cancel_execution_batch,
+    create_retry_batch,
     prepare_execution_batch,
 )
 from app.services.planning_execution_runner import (
@@ -330,17 +334,21 @@ def test_pg_tx4b_vs_recovery_and_concurrent_resolution(
 
     # Seed passed VerificationRecord so CONFIRMED_EXECUTED is valid, then race two concurrent resolutions
     with pg_exec_factory() as db:
-        db.add(
-            VerificationRecord(
-                workflow_id=dispatch.workflow_id,
-                plan_step_id=dispatch.plan_step_id,
-                expected_result="ok",
-                actual_result="ok",
-                status="passed",
-                evidence_json={"mock": True},
-            )
+        ver_rec = VerificationRecord(
+            workflow_id=dispatch.workflow_id,
+            plan_step_id=dispatch.plan_step_id,
+            expected_result="ok",
+            actual_result="ok",
+            status="passed",
+            evidence_json={"mock": True},
         )
+        db.add(ver_rec)
+        er_row = db.get(ExecutionRecord, dispatch.execution_record_id)
+        assert er_row is not None
+        er_row.status = "succeeded"
+        er_row.verification_status = "passed"
         db.commit()
+        ver_id = ver_rec.id
 
     res_barrier = threading.Barrier(2)
     res_outcomes: list[str] = []
@@ -358,8 +366,17 @@ def test_pg_tx4b_vs_recovery_and_concurrent_resolution(
                     item_id=item_id,
                     resolution_outcome="CONFIRMED_EXECUTED",
                     evidence_type="mock_tool_execution_receipt",
-                    proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id}",
-                    evidence_json={"er": str(dispatch.execution_record_id)},
+                    proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id};vr:{ver_id}",
+                    evidence_json={
+                        "execution_record_id": str(dispatch.execution_record_id),
+                        "verification_record_id": str(ver_id),
+                        "workflow_id": str(dispatch.workflow_id),
+                        "plan_step_id": str(dispatch.plan_step_id),
+                        "tool_name": dispatch.tool_name,
+                        "attempt_number": dispatch.attempt_number,
+                        "idempotency_key": dispatch.idempotency_key,
+                        "input_payload_hash": dispatch.input_payload_hash,
+                    },
                     verification_passed=True,
                 )
                 db.commit()
@@ -436,3 +453,134 @@ def test_pg_chunking_cancel_terminal_partial_success_and_owner_isolation(
         run_execution_chunk(
             pg_exec_factory, user=user_a, batch_id=batch.id, runner_id="r1", max_items=1
         )
+
+
+def test_pg_retry_attempt_identity_and_lock_order_no_deadlock(
+    pg_exec_factory: sessionmaker[Session],
+) -> None:
+    # S2.1-H02: Full end-to-end PG retry attempt identity
+    user, plan, items = _seed_pg_plan(pg_exec_factory, num_items=1, suffix="retry-id")
+    with pg_exec_factory() as db:
+        b1 = prepare_execution_batch(
+            db,
+            user=user,
+            proposal_id=plan.id,
+            idempotency_key="retry-id-b1",
+            item_specs={items[0].id: ExecutionStepSpec(tool_args={"query": "retry-check"})},
+        )
+        db.commit()
+
+    tok1 = uuid.uuid4()
+    i1 = claim_next_ready_item(
+        pg_exec_factory, user=user, batch_id=b1.id, chunk_token=tok1, runner_id="r1"
+    )
+    assert i1 is not None
+
+    with pg_exec_factory() as db:
+        b = db.get(PlanningExecutionBatch, b1.id)
+        assert b is not None
+        b.chunk_lease_acquired_at = datetime.now(UTC) - timedelta(seconds=65)
+        b.chunk_lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+        db.commit()
+
+    recover_expired_lease(pg_exec_factory, user=user, batch_id=b1.id)
+
+    with pg_exec_factory() as db:
+        b2, i2 = create_retry_batch(
+            db,
+            user=user,
+            batch_id=b1.id,
+            item_id=i1,
+            idempotency_key="retry-id-b2",
+            item_spec=ExecutionStepSpec(tool_args={"query": "retry-check"}),
+        )
+        db.commit()
+        assert i2.attempt_number == 2
+
+    tok2 = uuid.uuid4()
+    claimed_i2 = claim_next_ready_item(
+        pg_exec_factory, user=user, batch_id=b2.id, chunk_token=tok2, runner_id="r2"
+    )
+    assert claimed_i2 == i2.id
+
+    disp2 = start_dispatched_item(
+        pg_exec_factory, user=user, batch_id=b2.id, item_id=i2.id, chunk_token=tok2, runner_id="r2"
+    )
+    assert disp2.attempt_number == 2
+
+    with pg_exec_factory() as db:
+        er2 = db.get(ExecutionRecord, disp2.execution_record_id)
+        step2 = db.get(PlanStep, disp2.plan_step_id)
+        src_item = db.get(PlanningExecutionItem, i1)
+        assert er2 is not None and step2 is not None and src_item is not None
+        assert er2.attempt_number == 2
+        assert er2.idempotency_key == f"{disp2.workflow_id}:{step2.id}:attempt:2"
+        assert er2.input_payload_hash == compute_step_payload_hash(step2)
+        assert src_item.attempt_number == 1 and src_item.execution_status == "FAILED"
+
+    # Duplicate dispatch for same attempt rejected
+    with pytest.raises(ExecutionConflictError):
+        start_dispatched_item(
+            pg_exec_factory,
+            user=user,
+            batch_id=b2.id,
+            item_id=i2.id,
+            chunk_token=tok2,
+            runner_id="r2",
+        )
+
+    # S2.1-M01: Interleaving claim/Tx4a vs planning source update under lock_timeout (zero deadlocks)
+    user_m, plan_m, _ = _seed_pg_plan(pg_exec_factory, num_items=1, suffix="lock-ord")
+    with pg_exec_factory() as db:
+        bm = prepare_execution_batch(
+            db, user=user_m, proposal_id=plan_m.id, idempotency_key="lock-ord-b"
+        )
+        db.commit()
+
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    lock = threading.Lock()
+
+    def _claim_and_dispatch() -> None:
+        barrier.wait(timeout=5)
+        try:
+            tok = uuid.uuid4()
+            cid = claim_next_ready_item(
+                pg_exec_factory, user=user_m, batch_id=bm.id, chunk_token=tok, runner_id="rm"
+            )
+            if cid is not None:
+                start_dispatched_item(
+                    pg_exec_factory,
+                    user=user_m,
+                    batch_id=bm.id,
+                    item_id=cid,
+                    chunk_token=tok,
+                    runner_id="rm",
+                )
+            with lock:
+                outcomes.append("claimed_or_stale")
+        except ExecutionConflictError:
+            with lock:
+                outcomes.append("conflict")
+
+    def _lock_fence_and_plan() -> None:
+        with pg_exec_factory() as db:
+            db.execute(text("SET lock_timeout = '5000ms'"))
+            barrier.wait(timeout=5)
+            _lock_input_fence(db, user_id=user_m.id)
+            p_row = db.scalar(
+                select(PlanningPlan).where(PlanningPlan.id == plan_m.id).with_for_update()
+            )
+            assert p_row is not None
+            db.commit()
+            with lock:
+                outcomes.append("plan_locked")
+
+    ta = threading.Thread(target=_claim_and_dispatch)
+    tb = threading.Thread(target=_lock_fence_and_plan)
+    ta.start()
+    tb.start()
+    ta.join(timeout=10)
+    tb.join(timeout=10)
+    assert not ta.is_alive() and not tb.is_alive()
+    assert len(outcomes) == 2 and "plan_locked" in outcomes
