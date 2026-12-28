@@ -22,6 +22,7 @@ from app.db.models import (
     Task,
     User,
     VerificationRecord,
+    Workflow,
 )
 from app.orchestration.policy import compute_step_payload_hash
 from app.services.planning_context import build_planning_context
@@ -334,19 +335,35 @@ def test_pg_tx4b_vs_recovery_and_concurrent_resolution(
 
     # Seed passed VerificationRecord so CONFIRMED_EXECUTED is valid, then race two concurrent resolutions
     with pg_exec_factory() as db:
+        er_row = db.get(ExecutionRecord, dispatch.execution_record_id)
+        assert er_row is not None
+        er_row.status = "succeeded"
+        er_row.output_json = {
+            "tool": "research.mock_search",
+            "mock": True,
+            "query": "",
+            "results": [{"title": "PG", "snippet": "Evidence"}],
+        }
+        er_row.verification_status = "passed"
+        er_row.finished_at = datetime.now(UTC)
         ver_rec = VerificationRecord(
             workflow_id=dispatch.workflow_id,
             plan_step_id=dispatch.plan_step_id,
             expected_result="ok",
             actual_result="ok",
             status="passed",
-            evidence_json={"mock": True},
+            evidence_json={
+                "execution_record_id": str(dispatch.execution_record_id),
+                "workflow_id": str(dispatch.workflow_id),
+                "plan_id": str(dispatch.plan_id),
+                "plan_step_id": str(dispatch.plan_step_id),
+                "tool_name": dispatch.tool_name,
+                "attempt_number": dispatch.attempt_number,
+                "idempotency_key": dispatch.idempotency_key,
+                "input_payload_hash": dispatch.input_payload_hash,
+            },
         )
         db.add(ver_rec)
-        er_row = db.get(ExecutionRecord, dispatch.execution_record_id)
-        assert er_row is not None
-        er_row.status = "succeeded"
-        er_row.verification_status = "passed"
         db.commit()
         ver_id = ver_rec.id
 
@@ -371,6 +388,7 @@ def test_pg_tx4b_vs_recovery_and_concurrent_resolution(
                         "execution_record_id": str(dispatch.execution_record_id),
                         "verification_record_id": str(ver_id),
                         "workflow_id": str(dispatch.workflow_id),
+                        "plan_id": str(dispatch.plan_id),
                         "plan_step_id": str(dispatch.plan_step_id),
                         "tool_name": dispatch.tool_name,
                         "attempt_number": dispatch.attempt_number,
@@ -405,6 +423,14 @@ def test_pg_tx4b_vs_recovery_and_concurrent_resolution(
         )
         assert len(rows) == 1
         assert rows[0].resolution_outcome == "CONFIRMED_EXECUTED"
+        wf_settled = db.get(Workflow, dispatch.workflow_id)
+        step_settled = db.get(PlanStep, dispatch.plan_step_id)
+        item_settled = db.get(PlanningExecutionItem, item_id)
+        batch_settled = db.get(PlanningExecutionBatch, batch.id)
+        assert wf_settled is not None and wf_settled.state == "SUCCEEDED"
+        assert step_settled is not None and step_settled.status == "verified"
+        assert item_settled is not None and item_settled.execution_status == "VERIFIED"
+        assert batch_settled is not None and batch_settled.status == "SUCCEEDED"
 
 
 def test_pg_chunking_cancel_terminal_partial_success_and_owner_isolation(
@@ -584,3 +610,154 @@ def test_pg_retry_attempt_identity_and_lock_order_no_deadlock(
     tb.join(timeout=10)
     assert not ta.is_alive() and not tb.is_alive()
     assert len(outcomes) == 2 and "plan_locked" in outcomes
+
+
+def test_pg_stage22_atomic_settlement_and_rollback_on_failure(
+    pg_exec_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove CONFIRMED_EXECUTED atomically settles all tables and rolls back all on failure."""
+    import app.services.planning_execution_runner as runner_mod
+
+    user, plan, _ = _seed_pg_plan(pg_exec_factory, num_items=1, suffix="settle")
+    with pg_exec_factory() as db:
+        batch = prepare_execution_batch(
+            db, user=user, proposal_id=plan.id, idempotency_key="pg-s22-settle"
+        )
+        db.commit()
+
+    tok = uuid.uuid4()
+    item_id = claim_next_ready_item(
+        pg_exec_factory, user=user, batch_id=batch.id, chunk_token=tok, runner_id="r-s22"
+    )
+    assert item_id is not None
+    dispatch = start_dispatched_item(
+        pg_exec_factory,
+        user=user,
+        batch_id=batch.id,
+        item_id=item_id,
+        chunk_token=tok,
+        runner_id="r-s22",
+    )
+
+    # Timeout via finish_dispatched_item -> OUTCOME_UNCERTAIN, no VerificationRecord
+    fin = finish_dispatched_item(
+        pg_exec_factory,
+        user=user,
+        batch_id=batch.id,
+        dispatch=dispatch,
+        chunk_token=tok,
+        runner_id="r-s22",
+        tool_output=None,
+        tool_error="Tool 'research.mock_search' exceeded 0.1s timeout.",
+        timed_out=True,
+    )
+    assert fin == "uncertain"
+
+    # Seed authoritative completed ExecutionRecord (without VerificationRecord yet)
+    with pg_exec_factory() as db:
+        er = db.get(ExecutionRecord, dispatch.execution_record_id)
+        assert er is not None
+        er.status = "succeeded"
+        er.output_json = {"tool": "research.mock_search", "mock": True, "query": "", "results": []}
+        db.commit()
+
+    ev = {
+        "execution_record_id": str(dispatch.execution_record_id),
+        "workflow_id": str(dispatch.workflow_id),
+        "plan_id": str(dispatch.plan_id),
+        "plan_step_id": str(dispatch.plan_step_id),
+        "tool_name": dispatch.tool_name,
+        "attempt_number": dispatch.attempt_number,
+        "idempotency_key": dispatch.idempotency_key,
+        "input_payload_hash": dispatch.input_payload_hash,
+    }
+
+    # Forced failure mid-settlement MUST roll back EVERY mutation
+    def _boom(*_args: object, **_kwargs: object) -> str:
+        raise RuntimeError("Simulated settlement failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runner_mod, "aggregate_batch_status", _boom)
+        with pg_exec_factory() as db:
+            with pytest.raises(RuntimeError, match="Simulated settlement failure"):
+                resolve_uncertain_item(
+                    db,
+                    user=user,
+                    batch_id=batch.id,
+                    item_id=item_id,
+                    resolution_outcome="CONFIRMED_EXECUTED",
+                    evidence_type="mock_tool_execution_receipt",
+                    proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id}",
+                    evidence_json=ev,
+                    verification_passed=False,
+                )
+            db.rollback()
+
+    with pg_exec_factory() as db:
+        it_pre = db.get(PlanningExecutionItem, item_id)
+        wf_pre = db.get(Workflow, dispatch.workflow_id)
+        step_pre = db.get(PlanStep, dispatch.plan_step_id)
+        er_pre = db.get(ExecutionRecord, dispatch.execution_record_id)
+        b_pre = db.get(PlanningExecutionBatch, batch.id)
+        vr_pre = db.scalar(
+            select(VerificationRecord).where(VerificationRecord.workflow_id == dispatch.workflow_id)
+        )
+        res_pre = list(
+            db.scalars(
+                select(PlanningExecutionResolution).where(
+                    PlanningExecutionResolution.execution_item_id == item_id
+                )
+            ).all()
+        )
+        assert it_pre is not None and it_pre.execution_status == "OUTCOME_UNCERTAIN"
+        assert wf_pre is not None and wf_pre.state == "RUNNING"
+        assert step_pre is not None and step_pre.status == "running"
+        assert er_pre is not None and er_pre.verification_status is None
+        assert b_pre is not None and b_pre.status == "RUNNING"
+        assert vr_pre is None
+        assert res_pre == []
+
+    # Clean settlement commits all 7 entities atomically
+    with pg_exec_factory() as db:
+        resolve_uncertain_item(
+            db,
+            user=user,
+            batch_id=batch.id,
+            item_id=item_id,
+            resolution_outcome="CONFIRMED_EXECUTED",
+            evidence_type="mock_tool_execution_receipt",
+            proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id}",
+            evidence_json=ev,
+            verification_passed=False,
+        )
+        db.commit()
+
+    with pg_exec_factory() as db:
+        it_ok = db.get(PlanningExecutionItem, item_id)
+        wf_ok = db.get(Workflow, dispatch.workflow_id)
+        step_ok = db.get(PlanStep, dispatch.plan_step_id)
+        er_ok = db.get(ExecutionRecord, dispatch.execution_record_id)
+        b_ok = db.get(PlanningExecutionBatch, batch.id)
+        vr_ok = db.scalar(
+            select(VerificationRecord).where(VerificationRecord.workflow_id == dispatch.workflow_id)
+        )
+        res_ok = list(
+            db.scalars(
+                select(PlanningExecutionResolution).where(
+                    PlanningExecutionResolution.execution_item_id == item_id
+                )
+            ).all()
+        )
+        assert it_ok is not None and it_ok.execution_status == "FAILED"
+        assert it_ok.execution_outcome == "EXECUTED"
+        assert it_ok.verification_outcome == "FAILED"
+        assert it_ok.retry_eligible is False
+        assert wf_ok is not None and wf_ok.state == "FAILED"
+        assert step_ok is not None and step_ok.status == "failed"
+        assert er_ok is not None and er_ok.verification_status == "failed"
+        assert er_ok.finished_at is not None
+        assert b_ok is not None and b_ok.status == "FAILED"
+        assert vr_ok is not None and vr_ok.status == "failed"
+        assert vr_ok.evidence_json.get("execution_record_id") == str(dispatch.execution_record_id)
+        assert len(res_ok) == 1 and res_ok[0].resolution_outcome == "CONFIRMED_EXECUTED"

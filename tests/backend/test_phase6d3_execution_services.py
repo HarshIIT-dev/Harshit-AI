@@ -25,10 +25,13 @@ from app.db.models import (
     Task,
     User,
     VerificationRecord,
+    Workflow,
 )
 from app.orchestration.executor import _MOCK_TOOL_REGISTRY
 from app.orchestration.policy import compute_step_payload_hash
 from app.services.planning_execution_errors import (
+    MAX_OUTSTANDING_TOOL_INVOCATIONS,
+    MAX_TOOL_WORKERS,
     ExecutionAuthorizationError,
     ExecutionConflictError,
     ExecutionLeaseError,
@@ -42,9 +45,11 @@ from app.services.planning_execution_prep import (
     resolve_execution_approval,
 )
 from app.services.planning_execution_runner import (
+    BoundedToolExecutor,
     aggregate_batch_status,
     claim_next_ready_item,
     finish_dispatched_item,
+    get_tool_worker_stats,
     invoke_registered_mock_tool,
     recover_expired_lease,
     resolve_uncertain_item,
@@ -353,6 +358,7 @@ def test_expired_lease_tx4b_fencing_recovery_and_resolution_rules() -> None:
         auth_ev = {
             "execution_record_id": str(dispatch.execution_record_id),
             "workflow_id": str(dispatch.workflow_id),
+            "plan_id": str(dispatch.plan_id),
             "plan_step_id": str(dispatch.plan_step_id),
             "tool_name": dispatch.tool_name,
             "attempt_number": dispatch.attempt_number,
@@ -360,11 +366,36 @@ def test_expired_lease_tx4b_fencing_recovery_and_resolution_rules() -> None:
             "input_payload_hash": expected_hash,
         }
 
-        # S2.1-H01 negative tests: tampered evidence fields must fail closed
+        # Stage 2.2: ExecutionRecord(status='started') proves dispatch only, NOT execution
+        with pytest.raises(ExecutionValidationError):
+            resolve_uncertain_item(
+                db,
+                user=user,
+                batch_id=batch.id,
+                item_id=item.id,
+                resolution_outcome="CONFIRMED_EXECUTED",
+                evidence_type="mock_tool_execution_receipt",
+                proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id}",
+                evidence_json=auth_ev,
+                verification_passed=False,
+                supersession_reason="Started record is not execution proof",
+            )
+
+        # Persist authoritative completed ExecutionRecord output
+        er_row = db.get(ExecutionRecord, dispatch.execution_record_id)
+        assert er_row is not None
+        er_row.status = "succeeded"
+        er_row.output_json = {"tool": "research.mock_search", "mock": True, "query": "", "results": []}
+        er_row.finished_at = datetime.now(UTC)
+        db.flush()
+
+        # S2.1-H01 / Stage 2.2 negative tests: tampered evidence fields must fail closed
         for bad_field, bad_val in (
             ("workflow_id", str(uuid.uuid4())),
+            ("plan_id", str(uuid.uuid4())),
             ("execution_record_id", str(uuid.uuid4())),
             ("plan_step_id", str(uuid.uuid4())),
+            ("tool_name", "workspace.mock_list"),
             ("attempt_number", 99),
             ("idempotency_key", "wrong-key"),
             ("input_payload_hash", "0" * 64),
@@ -415,6 +446,9 @@ def test_expired_lease_tx4b_fencing_recovery_and_resolution_rules() -> None:
         assert item.execution_status == "FAILED"
         assert item.execution_outcome == "EXECUTED"
         assert item.retry_eligible is False
+        wf_row = db.get(Workflow, dispatch.workflow_id)
+        assert wf_row is not None and wf_row.state == "FAILED"
+        assert step.status == "failed"
 
         # Confirmed resolution is immutable and retry is blocked
         with pytest.raises(ExecutionConflictError):
@@ -610,3 +644,397 @@ def test_per_tool_verification_contracts_and_tx4b_identity_tampering() -> None:
         assert it2 is not None and it2.execution_status == "RUNNING"
         er2 = db.get(ExecutionRecord, disp2.execution_record_id)
         assert er2 is not None and er2.status == "started"
+
+
+def test_stage22_timeout_and_exception_produce_outcome_uncertain_without_verification_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, factory = _make_sqlite_factory()
+
+    # 1. Timeout after Tx4a_start -> OUTCOME_UNCERTAIN / UNCERTAIN / NOT_RUN, no VerificationRecord
+    with factory() as db:
+        u1, p1, items1, _ = _seed_approved_plan(db, num_items=1)
+        b1 = prepare_execution_batch(
+            db,
+            user=u1,
+            proposal_id=p1.id,
+            idempotency_key="s22-timeout",
+            item_specs={items1[0].id: ExecutionStepSpec(tool_args={"simulate_timeout": True})},
+        )
+        db.commit()
+
+    res1 = run_execution_chunk(
+        factory, user=u1, batch_id=b1.id, runner_id="r-to", timeout_seconds=0.1
+    )
+    assert res1.item_outcomes[0][1] == "uncertain"
+    assert res1.batch_status == "RUNNING"
+
+    with factory() as db:
+        it1 = db.get(PlanningExecutionItem, res1.item_outcomes[0][0])
+        assert it1 is not None
+        assert it1.execution_status == "OUTCOME_UNCERTAIN"
+        assert it1.execution_outcome == "UNCERTAIN"
+        assert it1.verification_outcome == "NOT_RUN"
+        assert it1.retry_eligible is False
+        er1 = db.scalar(select(ExecutionRecord).where(ExecutionRecord.workflow_id == it1.workflow_id))
+        assert er1 is not None
+        assert er1.status == "timed_out"
+        assert er1.verification_status is None
+        vr1 = db.scalar(
+            select(VerificationRecord).where(VerificationRecord.workflow_id == it1.workflow_id)
+        )
+        assert vr1 is None
+        wf1 = db.get(Workflow, it1.workflow_id)
+        assert wf1 is not None and wf1.state == "RUNNING"
+
+    # 2. Exception during tool invocation after Tx4a_start -> OUTCOME_UNCERTAIN, no VerificationRecord
+    def _exploding_tool(_args: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("Transient remote side-effect error")
+
+    monkeypatch.setitem(_MOCK_TOOL_REGISTRY, "research.mock_search", _exploding_tool)
+    with factory() as db:
+        u2, p2, _, _ = _seed_approved_plan(db, num_items=1)
+        b2 = prepare_execution_batch(db, user=u2, proposal_id=p2.id, idempotency_key="s22-err")
+        db.commit()
+
+    res2 = run_execution_chunk(factory, user=u2, batch_id=b2.id, runner_id="r-err")
+    assert res2.item_outcomes[0][1] == "uncertain"
+
+    with factory() as db:
+        it2 = db.get(PlanningExecutionItem, res2.item_outcomes[0][0])
+        assert it2 is not None
+        assert it2.execution_status == "OUTCOME_UNCERTAIN"
+        assert it2.execution_outcome == "UNCERTAIN"
+        assert it2.verification_outcome == "NOT_RUN"
+        assert it2.retry_eligible is False
+        er2 = db.scalar(select(ExecutionRecord).where(ExecutionRecord.workflow_id == it2.workflow_id))
+        assert er2 is not None
+        assert er2.status == "failed"
+        assert er2.verification_status is None
+        assert (
+            db.scalar(
+                select(VerificationRecord).where(VerificationRecord.workflow_id == it2.workflow_id)
+            )
+            is None
+        )
+        wf2 = db.get(Workflow, it2.workflow_id)
+        assert wf2 is not None and wf2.state == "RUNNING"
+
+
+def test_stage22_evidence_authenticity_and_verification_record_attempt_binding() -> None:
+    _, factory = _make_sqlite_factory()
+    with factory() as db:
+        user, plan, _, _ = _seed_approved_plan(db, num_items=1)
+        batch = prepare_execution_batch(
+            db, user=user, proposal_id=plan.id, idempotency_key="s22-ev-auth"
+        )
+        db.commit()
+
+    tok = uuid.uuid4()
+    item_id = claim_next_ready_item(
+        factory, user=user, batch_id=batch.id, chunk_token=tok, runner_id="r1"
+    )
+    assert item_id is not None
+    dispatch = start_dispatched_item(
+        factory, user=user, batch_id=batch.id, item_id=item_id, chunk_token=tok, runner_id="r1"
+    )
+
+    with factory() as db:
+        b = db.get(PlanningExecutionBatch, batch.id)
+        assert b is not None
+        b.chunk_lease_acquired_at = datetime.now(UTC) - timedelta(seconds=65)
+        b.chunk_lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+        db.commit()
+    recover_expired_lease(factory, user=user, batch_id=batch.id)
+
+    with factory() as db:
+        item = db.get(PlanningExecutionItem, item_id)
+        step = db.get(PlanStep, dispatch.plan_step_id)
+        er = db.get(ExecutionRecord, dispatch.execution_record_id)
+        assert item is not None and step is not None and er is not None
+        payload_hash = compute_step_payload_hash(step)
+        base_ev = {
+            "execution_record_id": str(er.id),
+            "workflow_id": str(dispatch.workflow_id),
+            "plan_id": str(dispatch.plan_id),
+            "plan_step_id": str(dispatch.plan_step_id),
+            "tool_name": dispatch.tool_name,
+            "attempt_number": dispatch.attempt_number,
+            "idempotency_key": dispatch.idempotency_key,
+            "input_payload_hash": payload_hash,
+        }
+
+        # CONFIRMED_NOT_EXECUTED after Tx4a_start fails closed (no provider adapter in Stage 2)
+        with pytest.raises(ExecutionValidationError):
+            resolve_uncertain_item(
+                db,
+                user=user,
+                batch_id=batch.id,
+                item_id=item.id,
+                resolution_outcome="CONFIRMED_NOT_EXECUTED",
+                evidence_type="provider_non_execution_receipt",
+                proof_ref=f"idem:{dispatch.idempotency_key}",
+                evidence_json=base_ev,
+            )
+
+        # Unbound VerificationRecord (missing execution_record_id / wrong attempt) rejected
+        er.status = "succeeded"
+        er.output_json = {
+            "tool": "research.mock_search",
+            "mock": True,
+            "query": "",
+            "results": [{"title": "A", "snippet": "B"}],
+        }
+        er.verification_status = "passed"
+        er.finished_at = datetime.now(UTC)
+
+        vr_unbound = VerificationRecord(
+            workflow_id=dispatch.workflow_id,
+            plan_step_id=dispatch.plan_step_id,
+            expected_result="ok",
+            actual_result="ok",
+            status="passed",
+            evidence_json={"mock": True},
+        )
+        vr_other_attempt = VerificationRecord(
+            workflow_id=dispatch.workflow_id,
+            plan_step_id=dispatch.plan_step_id,
+            expected_result="ok",
+            actual_result="ok",
+            status="passed",
+            evidence_json={**base_ev, "attempt_number": 99},
+        )
+        vr_bound = VerificationRecord(
+            workflow_id=dispatch.workflow_id,
+            plan_step_id=dispatch.plan_step_id,
+            expected_result="ok",
+            actual_result="ok",
+            status="passed",
+            evidence_json=base_ev,
+        )
+        db.add_all([vr_unbound, vr_other_attempt, vr_bound])
+        db.flush()
+
+        for bad_vr in (vr_unbound, vr_other_attempt):
+            with pytest.raises(ExecutionValidationError):
+                resolve_uncertain_item(
+                    db,
+                    user=user,
+                    batch_id=batch.id,
+                    item_id=item.id,
+                    resolution_outcome="CONFIRMED_EXECUTED",
+                    evidence_type="mock_tool_execution_receipt",
+                    proof_ref=f"wf:{dispatch.workflow_id};er:{er.id};vr:{bad_vr.id}",
+                    evidence_json={**base_ev, "verification_record_id": str(bad_vr.id)},
+                    verification_passed=True,
+                )
+
+        # Authoritative bound VerificationRecord succeeds and settles workflow + step + batch
+        resolve_uncertain_item(
+            db,
+            user=user,
+            batch_id=batch.id,
+            item_id=item.id,
+            resolution_outcome="CONFIRMED_EXECUTED",
+            evidence_type="mock_tool_execution_receipt",
+            proof_ref=f"wf:{dispatch.workflow_id};er:{er.id};vr:{vr_bound.id}",
+            evidence_json={**base_ev, "verification_record_id": str(vr_bound.id)},
+            verification_passed=True,
+        )
+        db.commit()
+        wf = db.get(Workflow, dispatch.workflow_id)
+        b_row = db.get(PlanningExecutionBatch, batch.id)
+        assert wf is not None and wf.state == "SUCCEEDED"
+        assert step.status == "verified"
+        assert b_row is not None and b_row.status == "SUCCEEDED"
+
+
+def test_stage22_tool_verifier_contracts_reject_mismatched_and_malformed_outputs() -> None:
+    _, factory = _make_sqlite_factory()
+    invalid_cases: list[tuple[ExecutionStepSpec, dict[str, object]]] = [
+        # research.mock_search: mismatched query
+        (
+            ExecutionStepSpec(
+                tool_name="research.mock_search",
+                required_capability="research.read",
+                risk_class="A0",
+                tool_args={"query": "expected-query"},
+            ),
+            {
+                "tool": "research.mock_search",
+                "mock": True,
+                "query": "different-query",
+                "results": [{"title": "T", "snippet": "S"}],
+            },
+        ),
+        # workspace.mock_list: empty entries rejected
+        (
+            ExecutionStepSpec(
+                tool_name="workspace.mock_list",
+                required_capability="workspace.read",
+                risk_class="A0",
+            ),
+            {"tool": "workspace.mock_list", "mock": True, "entries": []},
+        ),
+        # workspace.mock_list: malformed entry rejected
+        (
+            ExecutionStepSpec(
+                tool_name="workspace.mock_list",
+                required_capability="workspace.read",
+                risk_class="A0",
+            ),
+            {"tool": "workspace.mock_list", "mock": True, "entries": ["README.md", "   "]},
+        ),
+        # task.mock_create_or_update: mismatched title
+        (
+            ExecutionStepSpec(
+                tool_name="task.mock_create_or_update",
+                required_capability="task.write_internal",
+                risk_class="A1",
+                tool_args={"title": "Target Task"},
+            ),
+            {
+                "tool": "task.mock_create_or_update",
+                "mock": True,
+                "title": "Other Task",
+                "applied": True,
+            },
+        ),
+        # task.mock_create_or_update: applied=False
+        (
+            ExecutionStepSpec(
+                tool_name="task.mock_create_or_update",
+                required_capability="task.write_internal",
+                risk_class="A1",
+                tool_args={"title": "Target Task"},
+            ),
+            {
+                "tool": "task.mock_create_or_update",
+                "mock": True,
+                "title": "Target Task",
+                "applied": False,
+            },
+        ),
+        # artifact.mock_create: mismatched kind
+        (
+            ExecutionStepSpec(
+                tool_name="artifact.mock_create",
+                required_capability="artifact.write_internal",
+                risk_class="A1",
+                tool_args={"title": "Spec", "kind": "markdown"},
+            ),
+            {
+                "tool": "artifact.mock_create",
+                "mock": True,
+                "title": "Spec",
+                "kind": "json",
+                "created": True,
+            },
+        ),
+        # artifact.mock_create: created=False
+        (
+            ExecutionStepSpec(
+                tool_name="artifact.mock_create",
+                required_capability="artifact.write_internal",
+                risk_class="A1",
+                tool_args={"title": "Spec", "kind": "markdown"},
+            ),
+            {
+                "tool": "artifact.mock_create",
+                "mock": True,
+                "title": "Spec",
+                "kind": "markdown",
+                "created": False,
+            },
+        ),
+    ]
+
+    for idx, (spec, bad_output) in enumerate(invalid_cases):
+        with factory() as db:
+            u, p, _, _ = _seed_approved_plan(db, num_items=1)
+            b = prepare_execution_batch(
+                db, user=u, proposal_id=p.id, idempotency_key=f"s22-bad-{idx}", item_specs={p.items[0].id: spec}
+            )
+            db.commit()
+            ap = db.scalar(select(ApprovalRequest).where(ApprovalRequest.user_id == u.id))
+            if ap is not None:
+                resolve_execution_approval(
+                    db, user=u, batch_id=b.id, approval_id=ap.id, decision="approve"
+                )
+                db.commit()
+
+        tok = uuid.uuid4()
+        iid = claim_next_ready_item(factory, user=u, batch_id=b.id, chunk_token=tok, runner_id="r-v")
+        assert iid is not None
+        disp = start_dispatched_item(
+            factory, user=u, batch_id=b.id, item_id=iid, chunk_token=tok, runner_id="r-v"
+        )
+        res = finish_dispatched_item(
+            factory,
+            user=u,
+            batch_id=b.id,
+            dispatch=disp,
+            chunk_token=tok,
+            runner_id="r-v",
+            tool_output=bad_output,
+            tool_error=None,
+        )
+        assert res == "failed"
+        with factory() as db:
+            vr = db.scalar(
+                select(VerificationRecord).where(VerificationRecord.workflow_id == disp.workflow_id)
+            )
+            assert vr is not None and vr.status == "failed"
+            assert vr.evidence_json.get("execution_record_id") == str(disp.execution_record_id)
+            assert vr.evidence_json.get("criteria_evaluated_scope") == "fixed_tool_contract_only"
+
+
+def test_stage22_bounded_worker_capacity_rejects_excess_blocked_invocations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = threading.Event()
+    bounded = BoundedToolExecutor(
+        max_workers=MAX_TOOL_WORKERS, max_outstanding=MAX_OUTSTANDING_TOOL_INVOCATIONS
+    )
+
+    def _blocked(_args: dict[str, object]) -> dict[str, object]:
+        gate.wait(timeout=3.0)
+        return {
+            "tool": "research.mock_search",
+            "mock": True,
+            "query": "",
+            "results": [{"title": "T", "snippet": "S"}],
+        }
+
+    monkeypatch.setitem(_MOCK_TOOL_REGISTRY, "research.mock_search", _blocked)
+
+    # Saturate bounded capacity with timed-out blocked invocations
+    for _ in range(MAX_OUTSTANDING_TOOL_INVOCATIONS):
+        out, err, timed_out = invoke_registered_mock_tool(
+            "research.mock_search", {}, timeout_seconds=0.05, executor=bounded
+        )
+        assert timed_out is True
+        assert out is None
+        assert err is not None
+
+    assert bounded.active_invocations == MAX_OUTSTANDING_TOOL_INVOCATIONS
+
+    # Excess invocation is rejected immediately without blocking or spawning more workers
+    t0 = time.monotonic()
+    out_ex, err_ex, timed_out_ex = invoke_registered_mock_tool(
+        "research.mock_search", {}, timeout_seconds=0.5, executor=bounded
+    )
+    elapsed = time.monotonic() - t0
+    assert out_ex is None
+    assert timed_out_ex is False
+    assert err_ex is not None and "capacity exhausted" in err_ex.lower()
+    assert elapsed < 0.25
+    assert bounded.active_invocations == MAX_OUTSTANDING_TOOL_INVOCATIONS
+
+    # Release blocked workers and confirm capacity recovers
+    gate.set()
+    deadline = time.monotonic() + 2.0
+    while bounded.active_invocations > 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert bounded.active_invocations == 0
+    assert get_tool_worker_stats()["max_workers"] == MAX_TOOL_WORKERS
