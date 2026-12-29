@@ -1466,3 +1466,80 @@ def test_stage23_worker_callback_cannot_double_release_or_corrupt_accounting() -
     assert bounded.active_invocations == 0
     assert captured == [({"ok": True}, None)]
     assert get_tool_worker_stats()["max_workers"] == MAX_TOOL_WORKERS
+
+
+def test_senior_audit_cancel_workflow_retry_idempotency_and_dag_claim() -> None:
+    _, factory = _make_sqlite_factory()
+
+    # 1. Bug 1: Cancelling a batch with READY items transitions their Workflows to CANCELLED
+    with factory() as db:
+        u1, p1, _, _ = _seed_approved_plan(db, num_items=1)
+        b1 = prepare_execution_batch(db, user=u1, proposal_id=p1.id, idempotency_key="audit-c1")
+        db.commit()
+        it1 = b1.items[0]
+        wf_id = it1.workflow_id
+        assert wf_id is not None
+
+        cancelled = cancel_execution_batch(db, user=u1, batch_id=b1.id)
+        db.commit()
+        assert cancelled.status == "CANCELLED"
+        wf_row = db.get(Workflow, wf_id)
+        assert wf_row is not None and wf_row.state == "CANCELLED"
+
+    # 2. Bug 2: An unrelated BLOCKED item at rank 1 must NOT block an independent READY item
+    with factory() as db:
+        u2, p2, items2, task2 = _seed_approved_plan(db, num_items=2)
+        # Make rank 1 item blocked (bucket='blocked'), rank 2 item ready
+        items2[0].bucket = "blocked"
+        items2[0].task_id = None
+        items2[1].bucket = "must_do"
+        items2[1].task_id = task2.id
+        db.commit()
+
+        b2 = prepare_execution_batch(db, user=u2, proposal_id=p2.id, idempotency_key="audit-dag")
+        db.commit()
+        assert b2.blocked_items == 1
+        assert b2.eligible_items == 1
+
+    res = run_execution_chunk(factory, user=u2, batch_id=b2.id, runner_id="r-dag")
+    assert len(res.item_outcomes) == 1
+    assert res.item_outcomes[0][1] == "verified"
+    assert res.batch_status == "PARTIAL_SUCCESS"
+
+    # 3. Bug 5: create_retry_batch is idempotent on replay with the same idempotency_key
+    with factory() as db:
+        u3, p3, _, _ = _seed_approved_plan(db, num_items=1)
+        b3 = prepare_execution_batch(db, user=u3, proposal_id=p3.id, idempotency_key="audit-r1")
+        db.commit()
+
+    tok3 = uuid.uuid4()
+    i3 = claim_next_ready_item(
+        factory, user=u3, batch_id=b3.id, chunk_token=tok3, runner_id="r3"
+    )
+    assert i3 is not None
+    with factory() as db:
+        b3_row = db.get(PlanningExecutionBatch, b3.id)
+        assert b3_row is not None
+        b3_row.chunk_lease_acquired_at = datetime.now(UTC) - timedelta(seconds=65)
+        b3_row.chunk_lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+        db.commit()
+    recover_expired_lease(factory, user=u3, batch_id=b3.id)
+
+    with factory() as db:
+        rb1, ri1 = create_retry_batch(
+            db, user=u3, batch_id=b3.id, item_id=i3, idempotency_key="audit-retry-idem"
+        )
+        db.commit()
+        rb2, ri2 = create_retry_batch(
+            db, user=u3, batch_id=b3.id, item_id=i3, idempotency_key="audit-retry-idem"
+        )
+        assert rb2.id == rb1.id
+        assert ri2.id == ri1.id
+        with pytest.raises(ExecutionConflictError):
+            create_retry_batch(
+                db,
+                user=u3,
+                batch_id=b3.id,
+                item_id=uuid.uuid4(),
+                idempotency_key="audit-retry-idem",
+            )

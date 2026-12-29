@@ -587,6 +587,25 @@ def create_retry_batch(
 
     _lock_input_fence(db, user_id=user.id)
 
+    existing_retry_batch = db.scalar(
+        select(PlanningExecutionBatch)
+        .options(selectinload(PlanningExecutionBatch.items))
+        .where(
+            PlanningExecutionBatch.user_id == user.id,
+            PlanningExecutionBatch.idempotency_key == idempotency_key,
+        )
+    )
+    if existing_retry_batch is not None:
+        matching_item = next(
+            (i for i in existing_retry_batch.items if i.retried_from_item_id == item_id),
+            None,
+        )
+        if existing_retry_batch.retry_of_batch_id != batch_id or matching_item is None:
+            raise ExecutionConflictError(
+                "idempotency_key is already bound to a different retry batch or item."
+            )
+        return existing_retry_batch, matching_item
+
     plan_id_for_batch = db.scalar(
         select(PlanningExecutionBatch.planning_plan_id).where(
             PlanningExecutionBatch.id == batch_id,
@@ -779,6 +798,33 @@ def cancel_execution_batch(
             wf = db.get(Workflow, approval.workflow_id)
             if wf is not None:
                 revoke_approval(db, workflow=wf, approval=approval, user=user)
+
+        wfs_stmt = select(Workflow).where(
+            Workflow.id.in_(wf_ids_to_cancel),
+            Workflow.user_id == user.id,
+        )
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            wfs_stmt = wfs_stmt.with_for_update()
+        for wf in db.scalars(wfs_stmt).all():
+            if WorkflowState(wf.state) in (
+                WorkflowState.PLANNING,
+                WorkflowState.WAITING_APPROVAL,
+                WorkflowState.READY,
+            ):
+                transition_workflow(
+                    db,
+                    wf,
+                    WorkflowState.CANCELLED,
+                    event_type="workflow.cancelled",
+                    reason="Execution batch cancelled before claim.",
+                )
+                step = (
+                    db.scalar(select(PlanStep).where(PlanStep.plan_id == wf.plan.id))
+                    if wf.plan is not None
+                    else None
+                )
+                if step is not None and step.status in ("planned", "approved", "awaiting_approval"):
+                    step.status = "skipped"
 
     has_active_or_uncertain = any(
         i.execution_status in ACTIVE_OR_UNCERTAIN_ITEM_STATES for i in items

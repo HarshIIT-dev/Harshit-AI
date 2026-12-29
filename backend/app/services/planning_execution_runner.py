@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.db.models import (
     ApprovalRequest,
     ExecutionRecord,
+    GoalMilestoneDependency,
     Plan,
     PlanningExecutionBatch,
     PlanningExecutionItem,
@@ -531,6 +532,31 @@ def claim_next_ready_item(
                 if item.execution_status in PRE_CLAIM_CANCELABLE_ITEM_STATES:
                     item.execution_status = "CANCELLED"
                     item.blocker_reason = "Planning proposal became stale or superseded."
+                    if item.workflow_id is not None:
+                        wf = db.get(Workflow, item.workflow_id)
+                        if wf is not None and WorkflowState(wf.state) in (
+                            WorkflowState.PLANNING,
+                            WorkflowState.WAITING_APPROVAL,
+                            WorkflowState.READY,
+                        ):
+                            transition_workflow(
+                                db,
+                                wf,
+                                WorkflowState.CANCELLED,
+                                event_type="workflow.cancelled",
+                                reason="Planning proposal became stale or superseded.",
+                            )
+                            step = (
+                                db.scalar(select(PlanStep).where(PlanStep.plan_id == wf.plan.id))
+                                if wf.plan is not None
+                                else None
+                            )
+                            if step is not None and step.status in (
+                                "planned",
+                                "approved",
+                                "awaiting_approval",
+                            ):
+                                step.status = "skipped"
             has_verified = any(i.execution_status in ("VERIFIED", "RECONCILED") for i in items)
             has_active = any(i.execution_status in ACTIVE_OR_UNCERTAIN_ITEM_STATES for i in items)
             if not has_active:
@@ -547,24 +573,65 @@ def claim_next_ready_item(
             db.commit()
             return None
 
-        # Dependency readiness check: upstream failure/cancellation/uncertainty blocks downstream
-        has_upstream_failure = False
+        # Milestone-DAG dependency readiness check:
+        # An item is blocked/waiting only if an upstream prerequisite milestone in the batch
+        # has a failed/blocked/uncertain/cancelled item (blocks) or an incomplete item (waits).
+        ms_ids = {i.milestone_id for i in items if i.milestone_id is not None}
+        deps_by_ms: dict[uuid.UUID, set[uuid.UUID]] = {}
+        if ms_ids:
+            dep_rows = db.scalars(
+                select(GoalMilestoneDependency).where(
+                    GoalMilestoneDependency.user_id == user.id,
+                    GoalMilestoneDependency.milestone_id.in_(ms_ids),
+                    GoalMilestoneDependency.depends_on_milestone_id.in_(ms_ids),
+                )
+            ).all()
+            for dep in dep_rows:
+                deps_by_ms.setdefault(dep.milestone_id, set()).add(dep.depends_on_milestone_id)
+
+        def _has_prereq_in(
+            target_item: PlanningExecutionItem, statuses: tuple[str, ...]
+        ) -> bool:
+            if target_item.milestone_id is None:
+                return False
+            prereqs = deps_by_ms.get(target_item.milestone_id, set())
+            if not prereqs:
+                return False
+            return any(
+                other.id != target_item.id
+                and other.milestone_id in prereqs
+                and other.execution_status in statuses
+                for other in items
+            )
+
         claimed_item: PlanningExecutionItem | None = None
         for item in items:
-            if item.execution_status in ("FAILED", "CANCELLED", "OUTCOME_UNCERTAIN", "BLOCKED"):
-                has_upstream_failure = True
-                continue
+            if item.execution_status in ("CLAIMED", "RUNNING"):
+                break
             if item.execution_status == "READY":
-                if has_upstream_failure:
+                if _has_prereq_in(
+                    item, ("FAILED", "CANCELLED", "OUTCOME_UNCERTAIN", "BLOCKED")
+                ):
                     item.execution_status = "BLOCKED"
                     item.blocker_reason = (
                         "Blocked by upstream item failure, cancellation, or uncertainty."
                     )
                     continue
+                if _has_prereq_in(
+                    item,
+                    (
+                        "PENDING_ELIGIBILITY",
+                        "WORKFLOW_CREATED",
+                        "AWAITING_APPROVAL",
+                        "READY",
+                        "CLAIMED",
+                        "RUNNING",
+                    ),
+                ):
+                    continue
                 if item.workflow_id is None:
                     item.execution_status = "BLOCKED"
                     item.blocker_reason = "Missing associated workflow."
-                    has_upstream_failure = True
                     continue
                 wf = db.get(Workflow, item.workflow_id)
                 step = (
@@ -575,7 +642,6 @@ def claim_next_ready_item(
                 if wf is None or step is None:
                     item.execution_status = "BLOCKED"
                     item.blocker_reason = "Missing workflow plan step."
-                    has_upstream_failure = True
                     continue
                 if step.policy_decision == "REQUIRE_APPROVAL":
                     approval = db.scalar(
@@ -594,7 +660,6 @@ def claim_next_ready_item(
                     if not ok:
                         item.execution_status = "BLOCKED"
                         item.blocker_reason = reason
-                        has_upstream_failure = True
                         continue
 
                 item.execution_status = "CLAIMED"
@@ -607,8 +672,6 @@ def claim_next_ready_item(
                     entity_id=item.id,
                     metadata={"batch_id": str(batch.id), "chunk_token": str(chunk_token)},
                 )
-                break
-            if item.execution_status in ("CLAIMED", "RUNNING", "AWAITING_APPROVAL"):
                 break
 
         db.commit()
@@ -1535,16 +1598,20 @@ def resolve_uncertain_item(
                 and existing_ver.evidence_json.get("execution_record_id") == str(er.id)
             ):
                 expected_ver_status = "passed" if effective_passed else "failed"
-                if existing_ver.status != expected_ver_status or not _ver_evidence_matches(
-                    existing_ver,
-                    er_id=er.id,
-                    workflow_id=workflow.id,
-                    plan_id=exec_plan.id,
-                    step_id=step.id,
-                    tool_name=step.tool_name,
-                    attempt_number=item.attempt_number,
-                    expected_idem_key=expected_idem_key,
-                    expected_payload_hash=expected_payload_hash,
+                if (
+                    existing_ver.status != expected_ver_status
+                    or _as_utc(existing_ver.verified_at) < _as_utc(er.started_at)
+                    or not _ver_evidence_matches(
+                        existing_ver,
+                        er_id=er.id,
+                        workflow_id=workflow.id,
+                        plan_id=exec_plan.id,
+                        step_id=step.id,
+                        tool_name=step.tool_name,
+                        attempt_number=item.attempt_number,
+                        expected_idem_key=expected_idem_key,
+                        expected_payload_hash=expected_payload_hash,
+                    )
                 ):
                     raise ExecutionValidationError(
                         "Existing VerificationRecord contradicts deterministic verification."
