@@ -3,8 +3,8 @@
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -13,8 +13,11 @@ from app.core.config import Settings
 from app.core.security import get_app_settings, get_current_user
 from app.db.models import AgentRun, PlanningExecutionBatch, ReportJob, User, Workflow
 from app.db.session import get_db
+from app.orchestration.plan_validator import REGISTERED_MOCK_TOOLS
 from app.services.audit import record_audit_event
 from app.services.data_export import build_owner_data_export
+from app.services.planning_execution_errors import MAX_BATCH_ITEMS, MAX_CHUNK_ITEMS
+from app.services.planning_execution_prep import get_execution_budgets
 
 router = APIRouter(prefix="/system", tags=["system"])
 
@@ -162,6 +165,212 @@ def get_system_usage(
         report_jobs_queued=sum(1 for s in job_statuses if s == "QUEUED"),
         report_jobs_completed=sum(1 for s in job_statuses if s == "COMPLETED"),
         report_jobs_failed=sum(1 for s in job_statuses if s == "FAILED"),
+    )
+
+
+class ExecutionPauseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paused: bool
+    reason: str | None = None
+
+
+class ExecutionPauseResponse(BaseModel):
+    paused: bool
+    reason: str | None = None
+    updated_at: datetime | None = None
+
+
+@router.get(
+    "/execution-pause",
+    response_model=ExecutionPauseResponse,
+    summary="Get global execution pause state",
+)
+def get_execution_pause(
+    user: Annotated[User, Depends(get_current_user)],
+) -> ExecutionPauseResponse:
+    prefs = user.preferences_json if isinstance(user.preferences_json, dict) else {}
+    raw_at = prefs.get("execution_paused_at")
+    parsed_at = datetime.fromisoformat(raw_at) if isinstance(raw_at, str) else None
+    raw_reason = prefs.get("execution_pause_reason")
+    return ExecutionPauseResponse(
+        paused=prefs.get("execution_paused") is True,
+        reason=raw_reason if isinstance(raw_reason, str) else None,
+        updated_at=parsed_at,
+    )
+
+
+@router.post(
+    "/execution-pause",
+    response_model=ExecutionPauseResponse,
+    summary="Pause or resume new execution batches and item dispatches",
+)
+def set_execution_pause(
+    payload: ExecutionPauseRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> ExecutionPauseResponse:
+    now = datetime.now(UTC)
+    prefs = dict(user.preferences_json or {})
+    prefs["execution_paused"] = payload.paused
+    prefs["execution_paused_at"] = now.isoformat()
+    if payload.paused:
+        prefs["execution_pause_reason"] = (
+            payload.reason.strip() if payload.reason and payload.reason.strip() else None
+        )
+    else:
+        prefs.pop("execution_pause_reason", None)
+    user.preferences_json = prefs
+    record_audit_event(
+        db,
+        actor_id=user.id,
+        event_type="system.execution_paused" if payload.paused else "system.execution_resumed",
+        entity_type="user",
+        entity_id=user.id,
+        metadata={"paused": payload.paused, "reason": prefs.get("execution_pause_reason")},
+    )
+    db.commit()
+    return ExecutionPauseResponse(
+        paused=payload.paused,
+        reason=prefs.get("execution_pause_reason"),
+        updated_at=now,
+    )
+
+
+class ToolControlItem(BaseModel):
+    tool_name: str
+    enabled: bool
+
+
+class ToolControlUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name: str
+    enabled: bool
+
+
+@router.get(
+    "/tool-controls",
+    response_model=list[ToolControlItem],
+    summary="List registered tools and their owner-configured enabled state",
+)
+def get_tool_controls(
+    user: Annotated[User, Depends(get_current_user)],
+) -> list[ToolControlItem]:
+    prefs = user.preferences_json if isinstance(user.preferences_json, dict) else {}
+    raw_disabled = prefs.get("disabled_tools")
+    disabled = (
+        {t for t in raw_disabled if isinstance(t, str)}
+        if isinstance(raw_disabled, list)
+        else set()
+    )
+    return [
+        ToolControlItem(tool_name=name, enabled=name not in disabled)
+        for name in sorted(REGISTERED_MOCK_TOOLS)
+    ]
+
+
+@router.post(
+    "/tool-controls",
+    response_model=list[ToolControlItem],
+    summary="Enable or disable a registered tool for execution",
+)
+def set_tool_control(
+    payload: ToolControlUpdateRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> list[ToolControlItem]:
+    if payload.tool_name not in REGISTERED_MOCK_TOOLS:
+        raise HTTPException(status_code=400, detail="Unknown registered tool.")
+    prefs = dict(user.preferences_json or {})
+    raw_disabled = prefs.get("disabled_tools")
+    disabled = (
+        {t for t in raw_disabled if isinstance(t, str) and t in REGISTERED_MOCK_TOOLS}
+        if isinstance(raw_disabled, list)
+        else set()
+    )
+    if payload.enabled:
+        disabled.discard(payload.tool_name)
+    else:
+        disabled.add(payload.tool_name)
+    prefs["disabled_tools"] = sorted(disabled)
+    user.preferences_json = prefs
+    record_audit_event(
+        db,
+        actor_id=user.id,
+        event_type="system.tool_enabled" if payload.enabled else "system.tool_disabled",
+        entity_type="tool",
+        entity_id=payload.tool_name,
+        metadata={"tool_name": payload.tool_name, "enabled": payload.enabled},
+    )
+    db.commit()
+    return [
+        ToolControlItem(tool_name=name, enabled=name not in disabled)
+        for name in sorted(REGISTERED_MOCK_TOOLS)
+    ]
+
+
+class ExecutionBudgetsView(BaseModel):
+    max_batch_items: int
+    max_chunk_items: int
+    daily_token_budget: int | None = None
+
+
+class ExecutionBudgetsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_batch_items: int = Field(ge=1, le=MAX_BATCH_ITEMS)
+    max_chunk_items: int = Field(ge=1, le=MAX_CHUNK_ITEMS)
+    daily_token_budget: int | None = Field(default=None, ge=100)
+
+
+@router.get(
+    "/budgets",
+    response_model=ExecutionBudgetsView,
+    summary="Get owner-configured execution and token budgets",
+)
+def get_budgets(
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> ExecutionBudgetsView:
+    batch_cap, chunk_cap, token_cap = get_execution_budgets(db, user_id=user.id)
+    return ExecutionBudgetsView(
+        max_batch_items=batch_cap,
+        max_chunk_items=chunk_cap,
+        daily_token_budget=token_cap,
+    )
+
+
+@router.post(
+    "/budgets",
+    response_model=ExecutionBudgetsView,
+    summary="Update owner-configured execution and token budgets",
+)
+def update_budgets(
+    payload: ExecutionBudgetsUpdateRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> ExecutionBudgetsView:
+    prefs = dict(user.preferences_json or {})
+    prefs["budgets"] = {
+        "max_batch_items": payload.max_batch_items,
+        "max_chunk_items": payload.max_chunk_items,
+        "daily_token_budget": payload.daily_token_budget,
+    }
+    user.preferences_json = prefs
+    record_audit_event(
+        db,
+        actor_id=user.id,
+        event_type="system.budgets_updated",
+        entity_type="user",
+        entity_id=user.id,
+        metadata=prefs["budgets"],
+    )
+    db.commit()
+    return ExecutionBudgetsView(
+        max_batch_items=payload.max_batch_items,
+        max_chunk_items=payload.max_chunk_items,
+        daily_token_budget=payload.daily_token_budget,
     )
 
 

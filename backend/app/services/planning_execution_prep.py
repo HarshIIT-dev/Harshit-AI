@@ -47,6 +47,50 @@ from app.services.planning_lifecycle import PlanningNotFoundError
 from app.services.planning_service import _check_freshness, _lock_input_fence, _lock_plan
 
 
+def is_execution_paused(db: Session, *, user_id: uuid.UUID) -> bool:
+    """Return True if the owner has enabled the global execution pause switch."""
+    prefs = db.scalar(select(User.preferences_json).where(User.id == user_id))
+    return isinstance(prefs, dict) and prefs.get("execution_paused") is True
+
+
+def get_disabled_tools(db: Session, *, user_id: uuid.UUID) -> set[str]:
+    """Return the set of tool names disabled by the owner."""
+    prefs = db.scalar(select(User.preferences_json).where(User.id == user_id))
+    if not isinstance(prefs, dict):
+        return set()
+    raw = prefs.get("disabled_tools")
+    if not isinstance(raw, list):
+        return set()
+    return {t for t in raw if isinstance(t, str) and t in REGISTERED_MOCK_TOOLS}
+
+
+def get_execution_budgets(db: Session, *, user_id: uuid.UUID) -> tuple[int, int, int | None]:
+    """Return (max_batch_items, max_chunk_items, daily_token_budget) for the owner."""
+    from app.services.planning_execution_errors import MAX_CHUNK_ITEMS
+
+    prefs = db.scalar(select(User.preferences_json).where(User.id == user_id))
+    if not isinstance(prefs, dict):
+        return MAX_BATCH_ITEMS, MAX_CHUNK_ITEMS, None
+    raw = prefs.get("budgets")
+    if not isinstance(raw, dict):
+        return MAX_BATCH_ITEMS, MAX_CHUNK_ITEMS, None
+    batch_cap = raw.get("max_batch_items")
+    chunk_cap = raw.get("max_chunk_items")
+    token_cap = raw.get("daily_token_budget")
+    eff_batch = (
+        batch_cap
+        if isinstance(batch_cap, int) and 1 <= batch_cap <= MAX_BATCH_ITEMS
+        else MAX_BATCH_ITEMS
+    )
+    eff_chunk = (
+        chunk_cap
+        if isinstance(chunk_cap, int) and 1 <= chunk_cap <= MAX_CHUNK_ITEMS
+        else MAX_CHUNK_ITEMS
+    )
+    eff_tokens = token_cap if isinstance(token_cap, int) and token_cap >= 100 else None
+    return eff_batch, eff_chunk, eff_tokens
+
+
 def _order_plan_items_topologically(
     db: Session,
     *,
@@ -196,6 +240,19 @@ def _create_workflow_and_evaluate(
         )
         return wf, "BLOCKED", step.policy_reason
 
+    if spec.tool_name in get_disabled_tools(db, user_id=user.id):
+        step.policy_decision = "DENY"
+        step.policy_reason = f"Tool '{spec.tool_name}' is disabled by owner safety control."
+        step.status = "blocked"
+        transition_workflow(
+            db,
+            wf,
+            WorkflowState.BLOCKED,
+            event_type="workflow.blocked",
+            reason=step.policy_reason,
+        )
+        return wf, "BLOCKED", step.policy_reason
+
     evaluation = evaluate_step_policy(user=user, workflow=wf, step=step)
     step.policy_decision = evaluation.decision
     step.policy_reason = evaluation.reason
@@ -289,14 +346,19 @@ def prepare_execution_batch(
             )
         return existing_batch
 
+    if is_execution_paused(db, user_id=user.id):
+        raise ExecutionConflictError("Execution is globally paused by owner safety control.")
+
     now = datetime.now(UTC)
     plan = _require_fresh_approved_plan(db, user=user, proposal_id=proposal_id, now=now)
 
     if not plan.items:
         raise ExecutionValidationError("Approved planning proposal contains no items.")
-    if len(plan.items) > max_items:
+    owner_batch_cap, _, _ = get_execution_budgets(db, user_id=user.id)
+    effective_max_items = min(max_items, owner_batch_cap)
+    if len(plan.items) > effective_max_items:
         raise ExecutionValidationError(
-            f"Planning proposal has {len(plan.items)} items, exceeding bound {max_items}."
+            f"Planning proposal has {len(plan.items)} items, exceeding bound {effective_max_items}."
         )
 
     ordered_items = _order_plan_items_topologically(

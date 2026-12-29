@@ -57,7 +57,12 @@ from app.services.planning_execution_errors import (
     ExecutionNotFoundError,
     ExecutionValidationError,
 )
-from app.services.planning_execution_prep import _require_fresh_approved_plan
+from app.services.planning_execution_prep import (
+    _require_fresh_approved_plan,
+    get_disabled_tools,
+    get_execution_budgets,
+    is_execution_paused,
+)
 from app.services.planning_service import _as_utc, _lock_input_fence
 
 
@@ -456,6 +461,8 @@ def claim_next_ready_item(
 
     db = session_factory()
     try:
+        if is_execution_paused(db, user_id=user.id):
+            raise ExecutionConflictError("Execution is globally paused by owner safety control.")
         _lock_input_fence(db, user_id=user.id)
 
         plan_id_for_batch = db.scalar(
@@ -700,6 +707,8 @@ def start_dispatched_item(
     """
     db = session_factory()
     try:
+        if is_execution_paused(db, user_id=user.id):
+            raise ExecutionConflictError("Execution is globally paused by owner safety control.")
         _lock_input_fence(db, user_id=user.id)
 
         plan_id_for_batch = db.scalar(
@@ -795,6 +804,10 @@ def start_dispatched_item(
         evaluation = evaluate_step_policy(user=user, workflow=workflow, step=step)
         if evaluation.decision == "DENY" or step.tool_name not in REGISTERED_MOCK_TOOLS:
             raise ExecutionAuthorizationError(evaluation.reason)
+        if step.tool_name in get_disabled_tools(db, user_id=user.id):
+            raise ExecutionAuthorizationError(
+                f"Tool '{step.tool_name}' is disabled by owner safety control."
+            )
         if evaluation.decision == "REQUIRE_APPROVAL":
             try:
                 verify_and_consume_approval(
@@ -1757,6 +1770,13 @@ def run_execution_chunk(
     """Execute up to max_items READY items synchronously with zero DB locks during tool calls."""
     if max_items < 1 or max_items > MAX_CHUNK_ITEMS:
         raise ExecutionValidationError(f"max_items must be between 1 and {MAX_CHUNK_ITEMS}.")
+
+    with session_factory() as budget_db:
+        _, owner_chunk_cap, _ = get_execution_budgets(budget_db, user_id=user.id)
+        if max_items > owner_chunk_cap:
+            raise ExecutionValidationError(
+                f"max_items ({max_items}) exceeds owner chunk budget ({owner_chunk_cap})."
+            )
 
     chunk_token = uuid.uuid4()
     outcomes: list[tuple[uuid.UUID, str]] = []

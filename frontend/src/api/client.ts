@@ -12,6 +12,8 @@ import type {
   Goal,
   GoalHealth,
   GoalMilestoneDetail,
+  ExecutionBudgets,
+  ExecutionPauseState,
   GoalProgress,
   GoalProposal,
   GoalStatus,
@@ -48,6 +50,7 @@ import type {
   SystemUsageSummary,
   Task,
   TaskStatus,
+  ToolControlItem,
   UserProfile,
   Workflow,
   WorkflowDetail,
@@ -386,6 +389,30 @@ export const api = {
   getSystemUsage: () => request<SystemUsageSummary>("/api/v1/system/usage"),
 
   exportOwnerData: () => request<Record<string, unknown>>("/api/v1/system/export"),
+
+  getExecutionPause: () => request<ExecutionPauseState>("/api/v1/system/execution-pause"),
+
+  setExecutionPause: (paused: boolean, reason?: string) =>
+    request<ExecutionPauseState>("/api/v1/system/execution-pause", {
+      method: "POST",
+      body: JSON.stringify({ paused, reason: reason ?? null }),
+    }),
+
+  getToolControls: () => request<ToolControlItem[]>("/api/v1/system/tool-controls"),
+
+  setToolControl: (toolName: string, enabled: boolean) =>
+    request<ToolControlItem[]>("/api/v1/system/tool-controls", {
+      method: "POST",
+      body: JSON.stringify({ tool_name: toolName, enabled }),
+    }),
+
+  getBudgets: () => request<ExecutionBudgets>("/api/v1/system/budgets"),
+
+  updateBudgets: (payload: ExecutionBudgets) =>
+    request<ExecutionBudgets>("/api/v1/system/budgets", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   testProviderConnection: () =>
     request<ProviderStatus>("/api/v1/system/provider/test", { method: "POST" }),

@@ -913,6 +913,23 @@ export interface ReportJob {
   completed_at: string | null;
 }
 
+export interface ExecutionBudgets {
+  max_batch_items: number;
+  max_chunk_items: number;
+  daily_token_budget: number | null;
+}
+
+export interface ToolControlItem {
+  tool_name: string;
+  enabled: boolean;
+}
+
+export interface ExecutionPauseState {
+  paused: boolean;
+  reason: string | null;
+  updated_at: string | null;
+}
+
 export interface SystemUsageSummary {
   total_agent_runs: number;
   completed_agent_runs: number;

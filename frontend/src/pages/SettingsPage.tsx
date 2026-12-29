@@ -1,7 +1,14 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, api } from "../api/client";
-import type { ProviderStatus, SystemUsageSummary, UserProfile } from "../api/types";
+import type {
+  ExecutionBudgets,
+  ExecutionPauseState,
+  ProviderStatus,
+  SystemUsageSummary,
+  ToolControlItem,
+  UserProfile,
+} from "../api/types";
 import { downloadReport } from "../utils/downloadReport";
 
 interface SettingsPageProps {
@@ -24,8 +31,17 @@ export function SettingsPage({
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
   const [usageSummary, setUsageSummary] = useState<SystemUsageSummary | null>(null);
+  const [pauseState, setPauseState] = useState<ExecutionPauseState | null>(null);
+  const [toolControls, setToolControls] = useState<ToolControlItem[]>([]);
+  const [budgets, setBudgets] = useState<ExecutionBudgets | null>(null);
+  const [maxBatchInput, setMaxBatchInput] = useState("50");
+  const [maxChunkInput, setMaxChunkInput] = useState("10");
+  const [dailyTokenInput, setDailyTokenInput] = useState("");
+  const [savingBudgets, setSavingBudgets] = useState(false);
   const [testingProvider, setTestingProvider] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [togglingPause, setTogglingPause] = useState(false);
+  const [togglingTool, setTogglingTool] = useState<string | null>(null);
 
   useEffect(() => {
     void api
@@ -40,6 +56,29 @@ export function SettingsPage({
       .catch(() => {
         // non-blocking usage fetch
       });
+    void api
+      .getExecutionPause()
+      .then(setPauseState)
+      .catch(() => {
+        // non-blocking pause state fetch
+      });
+    void api
+      .getToolControls()
+      .then(setToolControls)
+      .catch(() => {
+        // non-blocking tool controls fetch
+      });
+    void api
+      .getBudgets()
+      .then((b) => {
+        setBudgets(b);
+        setMaxBatchInput(String(b.max_batch_items));
+        setMaxChunkInput(String(b.max_chunk_items));
+        setDailyTokenInput(b.daily_token_budget !== null ? String(b.daily_token_budget) : "");
+      })
+      .catch(() => {
+        // non-blocking budgets fetch
+      });
   }, []);
 
   async function handleTestProvider() {
@@ -52,6 +91,58 @@ export function SettingsPage({
       setError(err instanceof ApiError ? err.message : "Failed to test model provider.");
     } finally {
       setTestingProvider(false);
+    }
+  }
+
+  async function handleSaveBudgets() {
+    setSavingBudgets(true);
+    setError(null);
+    try {
+      const updated = await api.updateBudgets({
+        max_batch_items: Number(maxBatchInput),
+        max_chunk_items: Number(maxChunkInput),
+        daily_token_budget: dailyTokenInput.trim() ? Number(dailyTokenInput) : null,
+      });
+      setBudgets(updated);
+      setMaxBatchInput(String(updated.max_batch_items));
+      setMaxChunkInput(String(updated.max_chunk_items));
+      setDailyTokenInput(
+        updated.daily_token_budget !== null ? String(updated.daily_token_budget) : "",
+      );
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to save execution budgets.");
+    } finally {
+      setSavingBudgets(false);
+    }
+  }
+
+  async function handleToggleTool(toolName: string, currentlyEnabled: boolean) {
+    setTogglingTool(toolName);
+    setError(null);
+    try {
+      const updated = await api.setToolControl(toolName, !currentlyEnabled);
+      setToolControls(updated);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to update tool control.");
+    } finally {
+      setTogglingTool(null);
+    }
+  }
+
+  async function handleToggleExecutionPause() {
+    if (!pauseState) return;
+    setTogglingPause(true);
+    setError(null);
+    try {
+      const updated = await api.setExecutionPause(
+        !pauseState.paused,
+        !pauseState.paused ? "Owner manual safety pause." : undefined,
+      );
+      setPauseState(updated);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to update execution pause state.");
+    } finally {
+      setTogglingPause(false);
     }
   }
 
@@ -231,6 +322,108 @@ export function SettingsPage({
               {exporting ? "Exporting..." : "Export My Data (JSON)"}
             </button>
           </div>
+
+          {pauseState && (
+            <div style={{ marginTop: "1rem", borderTop: "1px solid var(--border-color, #333)", paddingTop: "0.75rem" }}>
+              <h3 style={{ fontSize: "1rem", marginBottom: "0.4rem" }}>Operational Safety Controls</h3>
+              <p className="muted" style={{ fontSize: "0.85rem" }}>
+                Global execution switch:{" "}
+                <strong className={pauseState.paused ? "alert-error" : "alert-success"}>
+                  {pauseState.paused ? "PAUSED" : "ACTIVE"}
+                </strong>
+                {pauseState.reason && <> ({pauseState.reason})</>}
+              </p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={togglingPause}
+                onClick={() => void handleToggleExecutionPause()}
+              >
+                {togglingPause
+                  ? "Updating..."
+                  : pauseState.paused
+                    ? "Resume Execution"
+                    : "Pause Execution"}
+              </button>
+              {toolControls.length > 0 && (
+                <div style={{ marginTop: "0.75rem", display: "grid", gap: "0.35rem" }}>
+                  <strong style={{ fontSize: "0.85rem" }}>Registered Tool Controls</strong>
+                  {toolControls.map((tc) => (
+                    <div
+                      key={tc.tool_name}
+                      style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "0.85rem" }}
+                    >
+                      <span>
+                        <code>{tc.tool_name}</code> —{" "}
+                        <span className={tc.enabled ? "alert-success" : "alert-error"}>
+                          {tc.enabled ? "Enabled" : "Disabled"}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={togglingTool === tc.tool_name}
+                        onClick={() => void handleToggleTool(tc.tool_name, tc.enabled)}
+                      >
+                        {tc.enabled ? `Disable ${tc.tool_name}` : `Enable ${tc.tool_name}`}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {budgets && (
+                <div style={{ marginTop: "0.75rem", display: "grid", gap: "0.4rem" }}>
+                  <strong style={{ fontSize: "0.85rem" }}>Execution Budgets</strong>
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "end" }}>
+                    <label style={{ fontSize: "0.8rem" }}>
+                      Max Batch Items
+                      <input
+                        aria-label="Max Batch Items"
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={maxBatchInput}
+                        onChange={(e) => setMaxBatchInput(e.target.value)}
+                        style={{ width: "5rem", marginLeft: "0.35rem" }}
+                      />
+                    </label>
+                    <label style={{ fontSize: "0.8rem" }}>
+                      Max Chunk Items
+                      <input
+                        aria-label="Max Chunk Items"
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={maxChunkInput}
+                        onChange={(e) => setMaxChunkInput(e.target.value)}
+                        style={{ width: "5rem", marginLeft: "0.35rem" }}
+                      />
+                    </label>
+                    <label style={{ fontSize: "0.8rem" }}>
+                      Daily Token Budget
+                      <input
+                        aria-label="Daily Token Budget"
+                        type="number"
+                        min={100}
+                        placeholder="Unlimited"
+                        value={dailyTokenInput}
+                        onChange={(e) => setDailyTokenInput(e.target.value)}
+                        style={{ width: "7rem", marginLeft: "0.35rem" }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={savingBudgets}
+                      onClick={() => void handleSaveBudgets()}
+                    >
+                      {savingBudgets ? "Saving..." : "Save Budgets"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </section>
       </div>
     </div>
