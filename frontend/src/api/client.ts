@@ -43,7 +43,9 @@ import type {
   ProviderStatus,
   ResolveUncertainRequest,
   ReportJob,
+  ReportJobStatus,
   ReportKind,
+  SystemUsageSummary,
   Task,
   TaskStatus,
   UserProfile,
@@ -381,6 +383,10 @@ export const api = {
 
   getProviderStatus: () => request<ProviderStatus>("/api/v1/system/provider"),
 
+  getSystemUsage: () => request<SystemUsageSummary>("/api/v1/system/usage"),
+
+  exportOwnerData: () => request<Record<string, unknown>>("/api/v1/system/export"),
+
   testProviderConnection: () =>
     request<ProviderStatus>("/api/v1/system/provider/test", { method: "POST" }),
 
@@ -585,6 +591,19 @@ export const api = {
 
   getReportJob: (jobId: string, signal?: AbortSignal) =>
     request<ReportJob>(`/api/v1/report-jobs/${jobId}`, { signal }),
+
+  listReportJobs: (
+    params?: { kind?: ReportKind; status?: ReportJobStatus; sourceId?: string; limit?: number },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.kind) qs.set("kind", params.kind);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.sourceId) qs.set("source_id", params.sourceId);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<ReportJob[]>(`/api/v1/report-jobs${suffix}`, { signal });
+  },
 
   preparePlanningExecution: (proposalId: string, idempotencyKey: string) =>
     request<PlanningExecutionBatch>(`/api/v1/planning/proposals/${proposalId}/prepare-execution`, {

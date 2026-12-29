@@ -15,6 +15,7 @@ vi.mock("../api/client", () => ({
     adjustPlanningProposal: vi.fn(),
     approvePlanningProposal: vi.fn(),
     rejectPlanningProposal: vi.fn(),
+    listReportJobs: vi.fn(),
   },
 }));
 
@@ -96,6 +97,7 @@ const PROPOSAL_READY: PlanningProposal = {
 describe("PlanningPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(api.listReportJobs).mockResolvedValue([]);
   });
 
   it("downloads the selected proposal report", async () => {

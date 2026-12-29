@@ -10,6 +10,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { PlanningExecutionHistory } from "../components/PlanningExecutionHistory";
 import { downloadReport } from "../utils/downloadReport";
 import { ReportJobControl } from "../components/ReportJobControl";
+import { ReportJobHistory } from "../components/ReportJobHistory";
 
 const BUCKET_ORDER = ["must_do", "should_do", "optional", "deferred", "blocked"] as const;
 
@@ -455,6 +456,8 @@ export function PlanningPage() {
           </div>
         </div>
       )}
+
+      <ReportJobHistory />
 
       <ConfirmDialog
         open={confirmDecision !== null}

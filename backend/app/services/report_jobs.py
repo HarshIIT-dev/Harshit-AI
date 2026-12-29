@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.db.models import ReportJob
 from app.schemas.planning import PlanningProposalResponse
 from app.schemas.planning_execution import ExecutionBatchView
-from app.schemas.report_jobs import ReportKind
+from app.schemas.report_jobs import ReportJobStatus, ReportKind
 from app.workers.planning_report import (
     ExecutionReport,
     PlanningReport,
@@ -40,6 +40,27 @@ def enqueue_report_job(
 
 def get_report_job(db: Session, *, user_id: uuid.UUID, job_id: uuid.UUID) -> ReportJob | None:
     return db.scalar(select(ReportJob).where(ReportJob.id == job_id, ReportJob.user_id == user_id))
+
+
+def list_report_jobs(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    kind: ReportKind | None = None,
+    status: ReportJobStatus | None = None,
+    source_id: uuid.UUID | None = None,
+    limit: int = 20,
+) -> list[ReportJob]:
+    """List owner-scoped report jobs ordered newest-first."""
+    stmt = select(ReportJob).where(ReportJob.user_id == user_id)
+    if kind is not None:
+        stmt = stmt.where(ReportJob.kind == kind)
+    if status is not None:
+        stmt = stmt.where(ReportJob.status == status)
+    if source_id is not None:
+        stmt = stmt.where(ReportJob.source_id == source_id)
+    stmt = stmt.order_by(ReportJob.created_at.desc(), ReportJob.id.desc()).limit(limit)
+    return list(db.scalars(stmt).all())
 
 
 def process_next_report_job(db: Session) -> bool:

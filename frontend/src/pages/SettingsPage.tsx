@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, api } from "../api/client";
-import type { ProviderStatus, UserProfile } from "../api/types";
+import type { ProviderStatus, SystemUsageSummary, UserProfile } from "../api/types";
+import { downloadReport } from "../utils/downloadReport";
 
 interface SettingsPageProps {
   user: UserProfile;
@@ -22,7 +23,9 @@ export function SettingsPage({
   const [error, setError] = useState<string | null>(null);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
+  const [usageSummary, setUsageSummary] = useState<SystemUsageSummary | null>(null);
   const [testingProvider, setTestingProvider] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   useEffect(() => {
     void api
@@ -30,6 +33,12 @@ export function SettingsPage({
       .then(setProviderStatus)
       .catch(() => {
         // non-blocking status fetch
+      });
+    void api
+      .getSystemUsage()
+      .then(setUsageSummary)
+      .catch(() => {
+        // non-blocking usage fetch
       });
   }, []);
 
@@ -43,6 +52,23 @@ export function SettingsPage({
       setError(err instanceof ApiError ? err.message : "Failed to test model provider.");
     } finally {
       setTestingProvider(false);
+    }
+  }
+
+  async function handleExportData() {
+    setExporting(true);
+    setError(null);
+    try {
+      const data = await api.exportOwnerData();
+      downloadReport({
+        filename: `paios-export-${new Date().toISOString().slice(0, 10)}.json`,
+        markdown: JSON.stringify(data, null, 2),
+        media_type: "application/json",
+      });
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to export owner data.");
+    } finally {
+      setExporting(false);
     }
   }
 
@@ -166,6 +192,45 @@ export function SettingsPage({
               </button>
             </div>
           )}
+
+          {usageSummary && (
+            <div style={{ marginTop: "1rem", borderTop: "1px solid var(--border-color, #333)", paddingTop: "0.75rem" }}>
+              <h3 style={{ fontSize: "1rem", marginBottom: "0.4rem" }}>Usage & Observability</h3>
+              <p className="muted" style={{ fontSize: "0.85rem" }}>
+                Agent runs: <strong>{usageSummary.total_agent_runs}</strong> (
+                {usageSummary.completed_agent_runs} completed, {usageSummary.failed_agent_runs} failed)
+              </p>
+              <p className="muted" style={{ fontSize: "0.85rem" }}>
+                Tokens: <strong>{usageSummary.total_tokens}</strong> (prompt{" "}
+                {usageSummary.total_prompt_tokens} / completion {usageSummary.total_completion_tokens})
+                {usageSummary.avg_latency_ms !== null && (
+                  <> · Avg latency: <strong>{usageSummary.avg_latency_ms} ms</strong></>
+                )}
+              </p>
+              <p className="muted" style={{ fontSize: "0.85rem" }}>
+                Execution batches: <strong>{usageSummary.execution_batches_total}</strong> (
+                {usageSummary.execution_batches_succeeded} succeeded) · Report jobs:{" "}
+                {usageSummary.report_jobs_queued} queued / {usageSummary.report_jobs_completed}{" "}
+                completed / {usageSummary.report_jobs_failed} failed
+              </p>
+            </div>
+          )}
+
+          <div style={{ marginTop: "1rem", borderTop: "1px solid var(--border-color, #333)", paddingTop: "0.75rem" }}>
+            <h3 style={{ fontSize: "1rem", marginBottom: "0.4rem" }}>Data Portability & Backup</h3>
+            <p className="muted" style={{ fontSize: "0.85rem" }}>
+              Download an owner-scoped, secret-free JSON export of your profile, goals, projects,
+              tasks, memories, workflows, and plans.
+            </p>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={exporting}
+              onClick={() => void handleExportData()}
+            >
+              {exporting ? "Exporting..." : "Export My Data (JSON)"}
+            </button>
+          </div>
         </section>
       </div>
     </div>

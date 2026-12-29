@@ -900,16 +900,33 @@ export interface ExecutionReport {
 }
 
 export type ReportKind = "planning" | "execution";
+export type ReportJobStatus = "QUEUED" | "COMPLETED" | "FAILED";
 export interface ReportJob {
   id: string;
   kind: ReportKind;
   source_id: string;
-  status: "QUEUED" | "COMPLETED" | "FAILED";
+  status: ReportJobStatus;
   filename: string | null;
   markdown: string | null;
   error_message: string | null;
   created_at: string;
   completed_at: string | null;
+}
+
+export interface SystemUsageSummary {
+  total_agent_runs: number;
+  completed_agent_runs: number;
+  failed_agent_runs: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  avg_latency_ms: number | null;
+  runs_by_provider: Record<string, number>;
+  execution_batches_total: number;
+  execution_batches_succeeded: number;
+  report_jobs_queued: number;
+  report_jobs_completed: number;
+  report_jobs_failed: number;
 }
 
 export interface ResolveUncertainRequest {

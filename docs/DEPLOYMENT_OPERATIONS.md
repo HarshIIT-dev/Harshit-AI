@@ -35,9 +35,12 @@ Never commit `.env`, credentials, tokens, private keys or production data.
 ## 5. Observability
 Structured logs include correlation ID, workflow ID, agent role, tool name, duration, status and redacted error class. Do not log raw secrets, full private documents or unnecessary prompt contents. Metrics include queue depth, workflow outcomes, model latency/cost, tool failures and approval wait time.
 
-## 6. Backup and recovery
-- Automated encrypted database backups.
-- Object storage versioning where available.
+## 6. Backup, export, and recovery
+- Automated encrypted database backups:
+  - PostgreSQL logical backup (`pg_dump --format=custom --no-owner --file=paios.dump`) and verified restore (`pg_restore --clean --if-exists --dbname=paios_restore paios.dump`).
+- Owner-scoped, secret-free JSON export:
+  - API: `GET /api/v1/system/export` (authenticated owner, audited as `system.data_exported`).
+  - CLI: `python -m app.cli export --email owner@example.com --output backups/paios-export.json` (in `backend/`).
 - Documented retention and deletion policy.
 - Restore drill before production and periodically thereafter.
 - Verify audit-log integrity and artifact checksums.

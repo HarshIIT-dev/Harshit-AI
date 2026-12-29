@@ -24,11 +24,12 @@ polls the job and offers **Download ready report** when it completes. Jobs
 remain queued while the worker is stopped.
 
 - `POST /api/v1/report-jobs` accepts `kind` and `source_id`.
+- `GET /api/v1/report-jobs` lists owner-scoped report jobs (with optional `kind`, `status`, `source_id`, and `limit` filters).
 - `GET /api/v1/report-jobs/{job_id}` returns the job state and completed report.
 
-The on-demand report endpoints remain available. The dashboard currently
-tracks queued jobs in the active page session. A job history view remains open
-for a later slice.
+The on-demand report endpoints remain available. The **Report job history**
+panel on the Planning page lists queued, completed, and failed jobs, polls
+while jobs are queued, and offers **Download report** once completed.
 
 ## Processing
 

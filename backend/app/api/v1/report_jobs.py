@@ -3,17 +3,17 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api.v1.planning_execution import get_execution
 from app.core.security import get_current_user
 from app.db.models import User
 from app.db.session import get_db
-from app.schemas.report_jobs import ReportJobRequest, ReportJobView
+from app.schemas.report_jobs import ReportJobRequest, ReportJobStatus, ReportJobView, ReportKind
 from app.services.planning_lifecycle import PlanningNotFoundError
 from app.services.planning_service import get_planning_proposal
-from app.services.report_jobs import enqueue_report_job, get_report_job
+from app.services.report_jobs import enqueue_report_job, get_report_job, list_report_jobs
 
 router = APIRouter(prefix="/report-jobs", tags=["report jobs"])
 Owner = Annotated[User, Depends(get_current_user)]
@@ -38,6 +38,26 @@ def create_report_job(payload: ReportJobRequest, user: Owner, db: Database) -> R
         db, user_id=user.id, kind=payload.kind, source_id=payload.source_id, snapshot=snapshot
     )
     return ReportJobView.model_validate(job)
+
+
+@router.get("", response_model=list[ReportJobView])
+def list_user_report_jobs(
+    user: Owner,
+    db: Database,
+    kind: ReportKind | None = None,
+    status: ReportJobStatus | None = None,
+    source_id: uuid.UUID | None = None,
+    limit: int = Query(default=20, ge=1, le=100),
+) -> list[ReportJobView]:
+    jobs = list_report_jobs(
+        db,
+        user_id=user.id,
+        kind=kind,
+        status=status,
+        source_id=source_id,
+        limit=limit,
+    )
+    return [ReportJobView.model_validate(j) for j in jobs]
 
 
 @router.get("/{job_id}", response_model=ReportJobView)

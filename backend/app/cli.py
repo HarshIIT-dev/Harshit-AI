@@ -2,7 +2,9 @@
 
 import argparse
 import getpass
+import json
 import sys
+from pathlib import Path
 
 from sqlalchemy import func, select
 
@@ -11,6 +13,7 @@ from app.core.security import hash_password
 from app.db.models import User
 from app.db.session import create_db_engine, create_session_factory
 from app.services.audit import record_audit_event
+from app.services.data_export import build_owner_data_export
 
 
 def run_bootstrap(email: str, display_name: str) -> int:
@@ -68,6 +71,32 @@ def run_bootstrap(email: str, display_name: str) -> int:
         engine.dispose()
 
 
+def run_export(email: str, output_path: str) -> int:
+    """Export owner-scoped data to a local JSON file without secrets."""
+    settings = get_settings()
+    if settings.database_url is None:
+        print("Error: DATABASE_URL is not configured.", file=sys.stderr)
+        return 1
+
+    engine = create_db_engine(settings.database_url.get_secret_value())
+    session_factory = create_session_factory(engine)
+    try:
+        with session_factory() as db:
+            user = db.scalar(select(User).where(User.email == email.strip().lower()))
+            if user is None:
+                print("Error: Owner account not found.", file=sys.stderr)
+                return 1
+            payload = build_owner_data_export(db, user=user, method="cli")
+            db.commit()
+            target = Path(output_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+            print(f"Exported owner data to {target}")
+            return 0
+    finally:
+        engine.dispose()
+
+
 def main() -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser(description="PAIOS administrative CLI")
@@ -77,9 +106,15 @@ def main() -> int:
     bootstrap_cmd.add_argument("--email", required=True, help="Owner email address")
     bootstrap_cmd.add_argument("--display-name", required=True, help="Owner display name")
 
+    export_cmd = subparsers.add_parser("export", help="Export owner data to JSON")
+    export_cmd.add_argument("--email", required=True, help="Owner email address")
+    export_cmd.add_argument("--output", required=True, help="Destination JSON file path")
+
     args = parser.parse_args()
     if args.command == "bootstrap":
         return run_bootstrap(args.email, args.display_name)
+    if args.command == "export":
+        return run_export(args.email, args.output)
     return 1
 
 
