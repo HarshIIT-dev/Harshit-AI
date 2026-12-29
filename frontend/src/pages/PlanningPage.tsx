@@ -7,6 +7,7 @@ import type {
   PrimaryDomain,
 } from "../api/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { PlanningExecutionHistory } from "../components/PlanningExecutionHistory";
 
 const BUCKET_ORDER = ["must_do", "should_do", "optional", "deferred", "blocked"] as const;
 
@@ -346,6 +347,9 @@ export function PlanningPage() {
                   </div>
                 </div>
 
+                {selected.status === "APPROVED" && (
+                  <PlanningExecutionHistory key={selected.id} proposalId={selected.id} />
+                )}
                 {selected.status === "APPROVED" && (
                   <div className="alert-info" style={{ marginTop: "0.75rem" }}>
                     Historical Approved Plan (Immutable). Approved{" "}

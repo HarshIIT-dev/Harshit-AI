@@ -73,6 +73,32 @@ def _make_sqlite_factory() -> tuple[Engine, sessionmaker[Session]]:
     return engine, sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
+def test_execution_history_views() -> None:
+    from app.api.v1.planning_execution import get_execution, list_executions
+
+    engine, factory = _make_sqlite_factory()
+    try:
+        with factory() as db:
+            user, plan, items, _ = _seed_approved_plan(db)
+            assert list_executions(plan.id, user, db) == []
+            batch = prepare_execution_batch(
+                db,
+                user=user,
+                proposal_id=plan.id,
+                idempotency_key="history-1",
+                item_specs={items[0].id: ExecutionStepSpec(tool_name="research.mock_search")},
+            )
+            db.commit()
+            history = list_executions(plan.id, user, db)
+            assert len(history) == 1
+            assert history[0].id == batch.id
+            assert history[0].items[0].planning_plan_item_id == items[0].id
+            assert get_execution(batch.id, user, db) == history[0]
+            assert list_executions(plan.id, user, db, limit=1, offset=1) == []
+    finally:
+        engine.dispose()
+
+
 def _seed_approved_plan(
     db: Session,
     *,

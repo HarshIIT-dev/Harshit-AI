@@ -839,3 +839,39 @@ export interface PlanningProposalListResponse {
   items: PlanningProposal[];
   total: number;
 }
+export interface PlanningExecutionItem {
+  id: string;
+  planning_plan_item_id: string;
+  task_id: string | null;
+  workflow_id: string | null;
+  execution_status: string;
+  execution_outcome: string;
+  verification_outcome: string;
+  attempt_number: number;
+  evidence_submitted: boolean;
+  blocker_reason: string | null;
+}
+
+export interface PlanningExecutionBatch {
+  id: string;
+  planning_plan_id: string;
+  planning_plan_version: number;
+  retry_of_batch_id: string | null;
+  status: string;
+  total_items: number;
+  eligible_items: number;
+  blocked_items: number;
+  failure_reason: string | null;
+  created_at: string;
+  updated_at: string;
+  items: PlanningExecutionItem[];
+}
+
+export interface PlanningExecutionChunk {
+  batch_id: string;
+  batch_status: string;
+  processed_in_chunk: number;
+  remaining_ready_items: number;
+  has_more_items: boolean;
+  fenced_out: boolean;
+}

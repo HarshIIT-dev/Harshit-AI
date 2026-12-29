@@ -11,6 +11,7 @@ from app.api.v1.identity import router as identity_router
 from app.api.v1.memories import router as memories_router
 from app.api.v1.personal_context import router as personal_context_router
 from app.api.v1.planning import router as planning_router
+from app.api.v1.planning_execution import router as planning_execution_router
 from app.api.v1.projects import router as projects_router
 from app.api.v1.system import router as system_router
 from app.api.v1.tasks import router as tasks_router
@@ -30,3 +31,4 @@ v1_router.include_router(identity_router)
 v1_router.include_router(personal_context_router)
 v1_router.include_router(domains_router)
 v1_router.include_router(planning_router)
+v1_router.include_router(planning_execution_router)

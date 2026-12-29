@@ -29,6 +29,8 @@ import type {
   PersonalContextSnapshot,
   Plan,
   PlanningCapacityState,
+  PlanningExecutionBatch,
+  PlanningExecutionChunk,
   PlanningHorizon,
   PlanningProposal,
   PlanningProposalListResponse,
@@ -555,6 +557,33 @@ export const api = {
 
   getPlanningCapacity: (signal?: AbortSignal) =>
     request<PlanningCapacityState>("/api/v1/planning/capacity", { signal }),
+
+  listPlanningExecutions: (proposalId: string, signal?: AbortSignal, offset = 0) =>
+    request<PlanningExecutionBatch[]>(
+      `/api/v1/planning/proposals/${proposalId}/executions?limit=20&offset=${offset}`,
+      { signal },
+    ),
+
+  getPlanningExecution: (batchId: string, signal?: AbortSignal) =>
+    request<PlanningExecutionBatch>(`/api/v1/planning/executions/${batchId}`, { signal }),
+
+  preparePlanningExecution: (proposalId: string, idempotencyKey: string) =>
+    request<PlanningExecutionBatch>(`/api/v1/planning/proposals/${proposalId}/prepare-execution`, {
+      method: "POST", body: JSON.stringify({ idempotency_key: idempotencyKey }),
+    }),
+
+  runPlanningExecution: (batchId: string) =>
+    request<PlanningExecutionChunk>(`/api/v1/planning/executions/${batchId}/run`, {
+      method: "POST", body: JSON.stringify({ max_items: 5 }),
+    }),
+
+  cancelPlanningExecution: (batchId: string) =>
+    request<PlanningExecutionBatch>(`/api/v1/planning/executions/${batchId}/cancel`, { method: "POST" }),
+
+  retryPlanningExecution: (batchId: string, itemId: string, idempotencyKey: string) =>
+    request<PlanningExecutionBatch>(`/api/v1/planning/executions/${batchId}/items/${itemId}/retry`, {
+      method: "POST", body: JSON.stringify({ idempotency_key: idempotencyKey }),
+    }),
 
   updatePlanningCapacity: (payload: {
     weekday_capacity_hours?: number | null;
