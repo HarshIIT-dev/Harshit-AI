@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -18,6 +19,18 @@ class RunExecutionRequest(ExecutionCommand):
     max_items: int = Field(default=5, ge=1, le=10)
 
 
+class ExecutionApprovalDecision(ExecutionCommand):
+    decision: Literal["approve", "reject"]
+
+
+class ResolveUncertainRequest(ExecutionCommand):
+    resolution_outcome: Literal["STILL_UNKNOWN", "CONFIRMED_NOT_EXECUTED", "CONFIRMED_EXECUTED"]
+    evidence_type: str = Field(min_length=1, max_length=128)
+    proof_ref: str = Field(min_length=1, max_length=256)
+    evidence_json: dict[str, Any]
+    supersession_reason: str | None = Field(default=None, max_length=2000)
+
+
 class ExecutionChunkView(BaseModel):
     batch_id: uuid.UUID
     batch_status: str
@@ -27,12 +40,21 @@ class ExecutionChunkView(BaseModel):
     fenced_out: bool
 
 
+class PendingExecutionApproval(BaseModel):
+    id: uuid.UUID
+    capability: str
+    risk_class: str
+    reason: str
+    payload_hash: str
+
+
 class ExecutionItemView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
     planning_plan_item_id: uuid.UUID
     task_id: uuid.UUID | None
+    milestone_id: uuid.UUID | None
     workflow_id: uuid.UUID | None
     execution_status: str
     execution_outcome: str
@@ -40,6 +62,8 @@ class ExecutionItemView(BaseModel):
     attempt_number: int
     evidence_submitted: bool
     blocker_reason: str | None
+    pending_approval_id: uuid.UUID | None = None
+    pending_approval: PendingExecutionApproval | None = None
 
 
 class ExecutionBatchView(BaseModel):

@@ -8,6 +8,7 @@ import type {
   DashboardSummary,
   DomainContextResponse,
   DomainListResponse,
+  ExecutionReport,
   Goal,
   GoalHealth,
   GoalMilestoneDetail,
@@ -34,11 +35,15 @@ import type {
   PlanningHorizon,
   PlanningProposal,
   PlanningProposalListResponse,
+  PlanningReport,
   PrimaryDomain,
   Priority,
   Project,
   ProjectStatus,
   ProviderStatus,
+  ResolveUncertainRequest,
+  ReportJob,
+  ReportKind,
   Task,
   TaskStatus,
   UserProfile,
@@ -558,6 +563,9 @@ export const api = {
   getPlanningCapacity: (signal?: AbortSignal) =>
     request<PlanningCapacityState>("/api/v1/planning/capacity", { signal }),
 
+  getPlanningReport: (proposalId: string, signal?: AbortSignal) =>
+    request<PlanningReport>(`/api/v1/planning/proposals/${proposalId}/report`, { signal }),
+
   listPlanningExecutions: (proposalId: string, signal?: AbortSignal, offset = 0) =>
     request<PlanningExecutionBatch[]>(
       `/api/v1/planning/proposals/${proposalId}/executions?limit=20&offset=${offset}`,
@@ -566,6 +574,17 @@ export const api = {
 
   getPlanningExecution: (batchId: string, signal?: AbortSignal) =>
     request<PlanningExecutionBatch>(`/api/v1/planning/executions/${batchId}`, { signal }),
+
+  getExecutionReport: (batchId: string, signal?: AbortSignal) =>
+    request<ExecutionReport>(`/api/v1/planning/executions/${batchId}/report`, { signal }),
+
+  createReportJob: (kind: ReportKind, sourceId: string) =>
+    request<ReportJob>("/api/v1/report-jobs", {
+      method: "POST", body: JSON.stringify({ kind, source_id: sourceId }),
+    }),
+
+  getReportJob: (jobId: string, signal?: AbortSignal) =>
+    request<ReportJob>(`/api/v1/report-jobs/${jobId}`, { signal }),
 
   preparePlanningExecution: (proposalId: string, idempotencyKey: string) =>
     request<PlanningExecutionBatch>(`/api/v1/planning/proposals/${proposalId}/prepare-execution`, {
@@ -580,9 +599,22 @@ export const api = {
   cancelPlanningExecution: (batchId: string) =>
     request<PlanningExecutionBatch>(`/api/v1/planning/executions/${batchId}/cancel`, { method: "POST" }),
 
+  reconcilePlanningExecution: (batchId: string) =>
+    request<PlanningExecutionBatch>(`/api/v1/planning/executions/${batchId}/reconcile`, { method: "POST" }),
+
+  decidePlanningExecutionApproval: (batchId: string, approvalId: string, decision: "approve" | "reject") =>
+    request<PlanningExecutionBatch>(`/api/v1/planning/executions/${batchId}/approvals/${approvalId}/resolve`, {
+      method: "POST", body: JSON.stringify({ decision }),
+    }),
+
   retryPlanningExecution: (batchId: string, itemId: string, idempotencyKey: string) =>
     request<PlanningExecutionBatch>(`/api/v1/planning/executions/${batchId}/items/${itemId}/retry`, {
       method: "POST", body: JSON.stringify({ idempotency_key: idempotencyKey }),
+    }),
+
+  resolveUncertainPlanningExecution: (batchId: string, itemId: string, payload: ResolveUncertainRequest) =>
+    request<PlanningExecutionBatch>(`/api/v1/planning/executions/${batchId}/items/${itemId}/resolve-uncertain`, {
+      method: "POST", body: JSON.stringify(payload),
     }),
 
   updatePlanningCapacity: (payload: {

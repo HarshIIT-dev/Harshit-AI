@@ -8,6 +8,8 @@ import type {
 } from "../api/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { PlanningExecutionHistory } from "../components/PlanningExecutionHistory";
+import { downloadReport } from "../utils/downloadReport";
+import { ReportJobControl } from "../components/ReportJobControl";
 
 const BUCKET_ORDER = ["must_do", "should_do", "optional", "deferred", "blocked"] as const;
 
@@ -112,6 +114,20 @@ export function PlanningPage() {
       setProposals((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to refresh proposal.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDownloadReport() {
+    if (!selected) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const report = await api.getPlanningReport(selected.id);
+      downloadReport(report);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to download planning report.");
     } finally {
       setBusy(false);
     }
@@ -316,6 +332,9 @@ export function PlanningPage() {
                     </small>
                   </div>
                   <div style={{ display: "flex", gap: "0.5rem" }}>
+                    <button type="button" className="btn" disabled={busy} onClick={() => void handleDownloadReport()}>
+                      Download report
+                    </button>
                     <button
                       type="button"
                       className="btn"
@@ -375,6 +394,7 @@ export function PlanningPage() {
                   Available: {selected.capacity_summary.total_net_available_hours ?? "Unconfigured"}
                   h
                 </p>
+                <ReportJobControl key={selected.id} kind="planning" sourceId={selected.id} />
 
                 {BUCKET_ORDER.map((bucket) => {
                   const bucketItems = selected.items.filter((it) => it.bucket === bucket);

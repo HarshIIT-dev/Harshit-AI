@@ -23,7 +23,9 @@ use Gemini when configured.
 | 6D.2 | Planning proposal lifecycle, review, approval and freshness handling |
 | 6D.3 Stage 1 | Execution database foundation and subsequent test corrections |
 | 6D.3 Stage 2 | Execution preparation, bounded execution, recovery and reconciliation services, through Stage 2.3 |
-| 6D.3 Stage 3 | Initial read-only execution history API and Planning page panel |
+| 6D.3 Stage 3 | Execution history and controls, uncertain-outcome resolution, and milestone evidence reconciliation integrated |
+| 6E.1 | Deterministic planning report generator, local CLI, API and dashboard download |
+| 6E.2 | Persistent report jobs, local worker process and dashboard polling |
 
 The earlier conversations describe repeated reviews and corrections before
 acceptance of milestones. Phase 6D.3 Stage 2.3 is documented as complete in
@@ -43,15 +45,19 @@ its remediation report. No independent acceptance of Stage 3 is recorded.
 
 ## Current integration state
 
-The migration head observed in the repository is `0017_phase6d3_execution`.
-The Stage 3 history slice adds list/detail GET endpoints and displays recent
-batches for approved proposals. It does not start execution. Preparation,
-run controls, cancellation, retries, resolution and reconciliation UI/API
-integration remain outstanding.
+The migration head is `0018_report_jobs`.
+Phase 6E.1 adds planning reports. The generator runs in process via the API or
+locally via stdin/stdout. Execution batch reports are also available through
+the API and Planning history download. Phase 6E.2 adds a separately run local
+worker using the shared database queue. See `docs/PHASE_6E_2_REPORT_JOBS.md`.
+Stage 3 includes history and controls for preparation, bounded execution,
+cancellation, retries, approval decisions, uncertain-outcome resolution and
+verified-evidence reconciliation. The design's preview endpoint and broader
+end-to-end validation remain outstanding.
 
-Focused verification for the history slice passed 15 backend tests, Ruff,
-Mypy, TypeScript, 22 frontend tests and the Vite build. PostgreSQL integration
-tests were not rerun for this slice. Earlier reported results are in the
+Focused verification passed 18 backend tests, 9 PostgreSQL execution integration
+tests, Ruff, Mypy, TypeScript, 25 frontend tests and the Vite build. Earlier
+reported results are in the
 phase reports and are not fresh verification of the current tree.
 
 ## References

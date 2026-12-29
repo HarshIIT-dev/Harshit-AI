@@ -843,6 +843,7 @@ export interface PlanningExecutionItem {
   id: string;
   planning_plan_item_id: string;
   task_id: string | null;
+  milestone_id: string | null;
   workflow_id: string | null;
   execution_status: string;
   execution_outcome: string;
@@ -850,6 +851,14 @@ export interface PlanningExecutionItem {
   attempt_number: number;
   evidence_submitted: boolean;
   blocker_reason: string | null;
+  pending_approval_id: string | null;
+  pending_approval: {
+    id: string;
+    capability: string;
+    risk_class: string;
+    reason: string;
+    payload_hash: string;
+  } | null;
 }
 
 export interface PlanningExecutionBatch {
@@ -874,4 +883,39 @@ export interface PlanningExecutionChunk {
   remaining_ready_items: number;
   has_more_items: boolean;
   fenced_out: boolean;
+}
+
+export interface PlanningReport {
+  proposal_id: string;
+  filename: string;
+  media_type: string;
+  markdown: string;
+}
+
+export interface ExecutionReport {
+  batch_id: string;
+  filename: string;
+  media_type: string;
+  markdown: string;
+}
+
+export type ReportKind = "planning" | "execution";
+export interface ReportJob {
+  id: string;
+  kind: ReportKind;
+  source_id: string;
+  status: "QUEUED" | "COMPLETED" | "FAILED";
+  filename: string | null;
+  markdown: string | null;
+  error_message: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface ResolveUncertainRequest {
+  resolution_outcome: "STILL_UNKNOWN" | "CONFIRMED_NOT_EXECUTED" | "CONFIRMED_EXECUTED";
+  evidence_type: string;
+  proof_ref: string;
+  evidence_json: Record<string, unknown>;
+  supersession_reason?: string;
 }

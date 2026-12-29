@@ -7,6 +7,7 @@ import type { PlanningCapacityState, PlanningProposal } from "../api/types";
 vi.mock("../api/client", () => ({
   api: {
     getPlanningCapacity: vi.fn(),
+    getPlanningReport: vi.fn(),
     updatePlanningCapacity: vi.fn(),
     listPlanningProposals: vi.fn(),
     generatePlanningProposal: vi.fn(),
@@ -95,6 +96,28 @@ const PROPOSAL_READY: PlanningProposal = {
 describe("PlanningPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("downloads the selected proposal report", async () => {
+    vi.mocked(api.getPlanningCapacity).mockResolvedValue(CAP_CONFIGURED);
+    vi.mocked(api.listPlanningProposals).mockResolvedValue({ items: [PROPOSAL_READY], total: 1 });
+    vi.mocked(api.getPlanningReport).mockResolvedValue({
+      proposal_id: "prop-1", filename: "planning.md", media_type: "text/markdown", markdown: "# Report\n",
+    });
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:report");
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      render(<PlanningPage />);
+      fireEvent.click(await screen.findByRole("button", { name: "Download report" }));
+      await waitFor(() => expect(click).toHaveBeenCalled());
+      expect(api.getPlanningReport).toHaveBeenCalledWith("prop-1");
+      expect(create).toHaveBeenCalledWith(expect.any(Blob));
+    } finally {
+      click.mockRestore();
+      create.mockRestore();
+      revoke.mockRestore();
+    }
   });
 
   it("renders proposal, opens plan-only approval dialog, and approves cleanly", async () => {

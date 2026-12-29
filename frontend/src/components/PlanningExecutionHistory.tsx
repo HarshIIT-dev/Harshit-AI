@@ -2,21 +2,29 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { PlanningExecutionBatch } from "../api/types";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ResolveExecutionDialog } from "./ResolveExecutionDialog";
+import { downloadReport } from "../utils/downloadReport";
+import { ReportJobControl } from "./ReportJobControl";
 
 type Command =
   | { kind: "prepare" }
-  | { kind: "run" | "cancel"; batchId: string }
+  | { kind: "run"; batchId: string }
+  | { kind: "cancel"; batchId: string }
+  | { kind: "reconcile"; batchId: string }
+  | { kind: "decision"; batchId: string; approvalId: string; decision: "approve" | "reject" }
   | { kind: "retry"; batchId: string; itemId: string };
 
 export function PlanningExecutionHistory({ proposalId }: { proposalId: string }) {
   const [batches, setBatches] = useState<PlanningExecutionBatch[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [command, setCommand] = useState<Command | null>(null);
   const [busy, setBusy] = useState(false);
   const [more, setMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [resolution, setResolution] = useState<{ batchId: string; itemId: string } | null>(null);
   const moreRequest = useRef<AbortController | null>(null);
   const keys = useRef(new Map<string, string>());
 
@@ -68,7 +76,7 @@ export function PlanningExecutionHistory({ proposalId }: { proposalId: string })
   async function executeCommand() {
     if (!command) return;
     setBusy(true);
-    setError(null);
+    setActionError(null);
     const keyName = command.kind === "prepare" ? `prepare:${proposalId}`
       : command.kind === "retry" ? `retry:${command.itemId}` : "";
     let key = keys.current.get(keyName);
@@ -80,15 +88,26 @@ export function PlanningExecutionHistory({ proposalId }: { proposalId: string })
       if (command.kind === "prepare") await api.preparePlanningExecution(proposalId, key!);
       else if (command.kind === "run") await api.runPlanningExecution(command.batchId);
       else if (command.kind === "cancel") await api.cancelPlanningExecution(command.batchId);
+      else if (command.kind === "reconcile") await api.reconcilePlanningExecution(command.batchId);
+      else if (command.kind === "decision") await api.decidePlanningExecutionApproval(command.batchId, command.approvalId, command.decision);
       else await api.retryPlanningExecution(command.batchId, command.itemId, key!);
       if (keyName) keys.current.delete(keyName);
       setCommand(null);
       setRefresh((n) => n + 1);
     } catch (err) {
       setCommand(null);
-      setError(err instanceof Error ? err.message : "Execution action failed.");
+      setActionError(err instanceof Error ? err.message : "Execution action failed.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function downloadExecutionReport(batchId: string) {
+    setActionError(null);
+    try {
+      downloadReport(await api.getExecutionReport(batchId));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to download execution report.");
     }
   }
 
@@ -107,6 +126,7 @@ export function PlanningExecutionHistory({ proposalId }: { proposalId: string })
       </div>
       {loading && <p className="muted">Loading execution history...</p>}
       {error && <p className="alert-error" role="alert">{error}</p>}
+      {actionError && <p className="alert-error" role="alert">{actionError}</p>}
       {!loading && !error && batches.length === 0 && <p className="muted">No execution batches yet.</p>}
       {!loading && !error && batches.map((batch) => (
         <details key={batch.id} style={{ marginTop: "0.5rem" }}>
@@ -115,6 +135,9 @@ export function PlanningExecutionHistory({ proposalId }: { proposalId: string })
           </summary>
           <p className="muted">Batch {batch.id} · {batch.eligible_items} eligible · {batch.blocked_items} blocked</p>
           <div style={{ display: "flex", gap: "0.5rem" }}>
+            <button type="button" className="btn" onClick={() => void downloadExecutionReport(batch.id)}>
+              Download execution report
+            </button>
             {(batch.status === "AUTHORIZED" || batch.status === "RUNNING") && (
               <button type="button" className="btn btn-primary" disabled={busy} onClick={() => setCommand({ kind: "run", batchId: batch.id })}>
                 Run next chunk
@@ -125,7 +148,13 @@ export function PlanningExecutionHistory({ proposalId }: { proposalId: string })
                 Cancel batch
               </button>
             )}
+            {batch.items.some((item) => item.execution_status === "VERIFIED" && item.milestone_id !== null) && (
+              <button type="button" className="btn" disabled={busy} onClick={() => setCommand({ kind: "reconcile", batchId: batch.id })}>
+                Submit verified evidence
+              </button>
+            )}
           </div>
+          <ReportJobControl kind="execution" sourceId={batch.id} />
           {batch.failure_reason && <p className="alert-warning">{batch.failure_reason}</p>}
           <ul>
             {batch.items.map((item) => (
@@ -136,6 +165,28 @@ export function PlanningExecutionHistory({ proposalId }: { proposalId: string })
                 {" · "}Attempt {item.attempt_number}
                 {item.evidence_submitted && " · Evidence submitted"}
                 {item.blocker_reason && <p className="muted">{item.blocker_reason}</p>}
+                {item.execution_status === "OUTCOME_UNCERTAIN" && (
+                  <button type="button" className="btn" disabled={busy}
+                    onClick={() => setResolution({ batchId: batch.id, itemId: item.id })}>
+                    Resolve outcome
+                  </button>
+                )}
+                {item.pending_approval_id && (
+                  <div>
+                    {item.pending_approval && <p className="muted">
+                      {item.pending_approval.reason} · {item.pending_approval.capability} · {item.pending_approval.risk_class}
+                      {" · "}Payload <code>{item.pending_approval.payload_hash}</code>
+                    </p>}
+                    <div style={{ display: "flex", gap: "0.5rem" }}>
+                    {(["approve", "reject"] as const).map((decision) => (
+                      <button key={decision} type="button" className="btn" disabled={busy}
+                        onClick={() => setCommand({ kind: "decision", batchId: batch.id, approvalId: item.pending_approval_id!, decision })}>
+                        {decision === "approve" ? "Approve step" : "Reject step"}
+                      </button>
+                    ))}
+                    </div>
+                  </div>
+                )}
                 {item.execution_status === "FAILED" && item.execution_outcome === "NOT_EXECUTED" && (
                   <button type="button" className="btn" disabled={busy} onClick={() => setCommand({ kind: "retry", batchId: batch.id, itemId: item.id })}>
                     Create retry batch
@@ -153,12 +204,16 @@ export function PlanningExecutionHistory({ proposalId }: { proposalId: string })
       )}
       <ConfirmDialog
         open={command !== null}
-        title={command?.kind === "prepare" ? "Prepare execution" : command?.kind === "run" ? "Run execution chunk" : command?.kind === "cancel" ? "Cancel execution batch" : "Create retry batch"}
-        message={command?.kind === "prepare" ? "Create an execution batch for this approved plan?" : command?.kind === "run" ? "Run up to five ready items in this batch?" : command?.kind === "cancel" ? "Cancel unstarted items in this batch?" : "Create a new batch for this failed item?"}
+        title={command?.kind === "prepare" ? "Prepare execution" : command?.kind === "run" ? "Run execution chunk" : command?.kind === "cancel" ? "Cancel execution batch" : command?.kind === "reconcile" ? "Submit verified evidence" : command?.kind === "decision" ? "Decide step approval" : "Create retry batch"}
+        message={command?.kind === "prepare" ? "Create an execution batch for this approved plan?" : command?.kind === "run" ? "Run up to five ready items in this batch?" : command?.kind === "cancel" ? "Cancel unstarted items in this batch?" : command?.kind === "reconcile" ? "Submit verified evidence to linked milestones for review?" : command?.kind === "decision" ? `${command.decision === "approve" ? "Approve" : "Reject"} this step?` : "Create a new batch for this failed item?"}
         confirmLabel="Confirm"
+        busy={busy}
         onConfirm={() => void executeCommand()}
-        onCancel={() => setCommand(null)}
+        onCancel={() => { if (!busy) setCommand(null); }}
       />
+      {resolution && <ResolveExecutionDialog {...resolution}
+        onClose={() => setResolution(null)}
+        onResolved={() => { setResolution(null); setRefresh((n) => n + 1); }} />}
     </section>
   );
 }

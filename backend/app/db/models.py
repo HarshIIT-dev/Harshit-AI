@@ -61,6 +61,35 @@ class User(Base):
     __table_args__ = (CheckConstraint("status IN ('active', 'disabled')", name="user_status"),)
 
 
+class ReportJob(Base):
+    """A locally rendered report from a captured planning or execution snapshot."""
+
+    __tablename__ = "report_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    source_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="QUEUED")
+    snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    filename: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    markdown: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('planning', 'execution')", name="report_job_kind"),
+        CheckConstraint("status IN ('QUEUED', 'COMPLETED', 'FAILED')", name="report_job_status"),
+        Index("ix_report_jobs_status_created", "status", "created_at"),
+        Index("ix_report_jobs_user_created", "user_id", "created_at"),
+    )
+
+
 class UserSession(Base):
     """Server-side authenticated user session persisted in database."""
 

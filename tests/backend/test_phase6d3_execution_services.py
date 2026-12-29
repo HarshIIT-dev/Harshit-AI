@@ -99,6 +99,159 @@ def test_execution_history_views() -> None:
         engine.dispose()
 
 
+def test_execution_application_commands() -> None:
+    from types import SimpleNamespace
+
+    from app.api.v1.planning_execution import (
+        cancel_execution,
+        prepare_execution,
+        run_execution,
+    )
+    from app.schemas.planning_execution import (
+        PrepareExecutionRequest,
+        RunExecutionRequest,
+    )
+
+    engine, factory = _make_sqlite_factory()
+    try:
+        with factory() as db:
+            user, plan, _, _ = _seed_approved_plan(db)
+            batch = prepare_execution(plan.id, PrepareExecutionRequest(idempotency_key="api-1"), user, db)
+            db.commit()
+            assert batch.status == "AUTHORIZED"
+            request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(session_factory=factory)))
+            result = run_execution(batch.id, RunExecutionRequest(max_items=1), request, user)
+            assert result.batch_id == batch.id
+            assert result.processed_in_chunk == 1
+            assert result.batch_status == "SUCCEEDED"
+
+        with factory() as db:
+            user, plan, _, _ = _seed_approved_plan(db)
+            batch = prepare_execution(plan.id, PrepareExecutionRequest(idempotency_key="api-2"), user, db)
+            cancelled = cancel_execution(batch.id, user, db)
+            assert cancelled.status == "CANCELLED"
+    finally:
+        engine.dispose()
+
+
+def test_execution_approval_application_view() -> None:
+    from app.api.v1.planning_execution import decide_execution_approval, get_execution
+    from app.schemas.planning_execution import ExecutionApprovalDecision
+
+    engine, factory = _make_sqlite_factory()
+    try:
+        with factory() as db:
+            user, plan, items, _ = _seed_approved_plan(db)
+            batch = prepare_execution_batch(
+                db, user=user, proposal_id=plan.id, idempotency_key="approval-view",
+                item_specs={items[0].id: ExecutionStepSpec(
+                    tool_name="research.mock_search", required_capability="external.draft",
+                    risk_class="A2",
+                )},
+            )
+            view = get_execution(batch.id, user, db)
+            approval = view.items[0].pending_approval
+            assert approval is not None
+            assert approval.capability == "external.draft"
+            updated = decide_execution_approval(
+                batch.id, approval.id, ExecutionApprovalDecision(decision="approve"), user, db
+            )
+            assert updated.status == "AUTHORIZED"
+            assert updated.items[0].pending_approval is None
+    finally:
+        engine.dispose()
+
+
+def test_verified_execution_reconciles_milestone_once() -> None:
+    from app.api.v1.planning_execution import reconcile_execution_batch
+
+    engine, factory = _make_sqlite_factory()
+    try:
+        with factory() as db:
+            user, plan, items, _ = _seed_approved_plan(db)
+            batch = prepare_execution_batch(db, user=user, proposal_id=plan.id, idempotency_key="rec")
+            db.commit()
+            user_id, batch_id, milestone_id = user.id, batch.id, items[0].milestone_id
+        run_execution_chunk(factory, user=user, batch_id=batch_id, runner_id="test")
+        with factory() as db:
+            user = db.get(User, user_id)
+            assert user is not None
+            first = reconcile_execution_batch(batch_id, user, db)
+            db.commit()
+            assert first.items[0].execution_status == "RECONCILED"
+            milestone = db.get(GoalMilestone, milestone_id)
+            assert milestone is not None
+            assert milestone.evidence_status == "ready_for_review"
+            assert milestone.status != "completed"
+            assert len(milestone.evidence_json) == 1
+            reconcile_execution_batch(batch_id, user, db)
+            db.commit()
+            assert len(milestone.evidence_json) == 1
+    finally:
+        engine.dispose()
+
+
+def test_planning_report_endpoint_returns_snapshot() -> None:
+    from app.api.v1.planning import get_proposal_report
+
+    engine, factory = _make_sqlite_factory()
+    try:
+        with factory() as db:
+            user, plan, _, _ = _seed_approved_plan(db)
+            report = get_proposal_report(plan.id, user, db)
+            assert report.proposal_id == plan.id
+            assert "# Planning report" in report.markdown
+            assert "Task 1" in report.markdown
+    finally:
+        engine.dispose()
+
+
+def test_execution_report_endpoint_returns_batch_snapshot() -> None:
+    from app.api.v1.planning_execution import get_execution_report
+
+    engine, factory = _make_sqlite_factory()
+    try:
+        with factory() as db:
+            user, plan, _, _ = _seed_approved_plan(db)
+            batch = prepare_execution_batch(db, user=user, proposal_id=plan.id, idempotency_key="report")
+            report = get_execution_report(batch.id, user, db)
+            assert report.batch_id == batch.id
+            assert "# Execution report" in report.markdown
+            assert "Status: AUTHORIZED" in report.markdown
+    finally:
+        engine.dispose()
+
+
+def test_report_job_endpoints_capture_planning_and_execution() -> None:
+    from app.api.v1.report_jobs import create_report_job, read_report_job
+    from app.schemas.report_jobs import ReportJobRequest
+    from app.services.report_jobs import process_next_report_job
+
+    engine, factory = _make_sqlite_factory()
+    try:
+        with factory() as db:
+            user, plan, _, _ = _seed_approved_plan(db)
+            batch = prepare_execution_batch(db, user=user, proposal_id=plan.id, idempotency_key="jobs")
+            db.flush()
+            planning = create_report_job(ReportJobRequest(kind="planning", source_id=plan.id), user, db)
+            execution = create_report_job(
+                ReportJobRequest(kind="execution", source_id=batch.id), user, db
+            )
+            assert planning.status == execution.status == "QUEUED"
+            user_id = user.id
+            db.commit()
+        for _ in range(2):
+            with factory.begin() as db:
+                assert process_next_report_job(db)
+        with factory() as db:
+            user = db.get(User, user_id)
+            assert user is not None
+            assert "# Planning report" in (read_report_job(planning.id, user, db).markdown or "")
+            assert "# Execution report" in (read_report_job(execution.id, user, db).markdown or "")
+    finally:
+        engine.dispose()
+
+
 def _seed_approved_plan(
     db: Session,
     *,

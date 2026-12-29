@@ -1037,7 +1037,7 @@ def test_pg_migration_0017_reversibility(pg_test_url: str) -> None:
 
     run_pg_alembic(pg_test_url, "head")
     with psycopg.connect(dsn) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0017_phase6d3_execution",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0018_report_jobs",)
         tables = {r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'").fetchall()}
         assert expected_tables.issubset(tables)
         triggers = {r[0] for r in conn.execute("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal").fetchall()}

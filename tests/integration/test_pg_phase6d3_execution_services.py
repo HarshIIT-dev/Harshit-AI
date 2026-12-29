@@ -144,6 +144,58 @@ def _seed_pg_plan(
         return user, plan, plan_items
 
 
+def test_pg_verified_evidence_reconciliation(pg_exec_factory: sessionmaker[Session]) -> None:
+    from app.services.planning_execution_reconciliation import reconcile_execution
+
+    factory = pg_exec_factory
+    user, plan, items = _seed_pg_plan(factory)
+    with factory() as db:
+        batch = prepare_execution_batch(db, user=user, proposal_id=plan.id, idempotency_key="pg-rec")
+        db.commit()
+        batch_id = batch.id
+    run_execution_chunk(factory, user=user, batch_id=batch_id, runner_id="pg-rec-run")
+    for _ in range(2):
+        with factory() as db:
+            reconcile_execution(db, user_id=user.id, batch_id=batch_id)
+            db.commit()
+            item = db.scalar(select(PlanningExecutionItem).where(
+                PlanningExecutionItem.batch_id == batch_id
+            ))
+            assert item is not None and item.execution_status == "RECONCILED"
+            milestone = db.get(GoalMilestone, items[0].milestone_id)
+            assert milestone is not None
+            assert milestone.evidence_status == "ready_for_review"
+            assert len(milestone.evidence_json) == 1
+
+
+def test_pg_report_job_worker_persists_result(
+    pg_exec_factory: sessionmaker[Session], pg_test_url: str
+) -> None:
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from app.api.v1.report_jobs import create_report_job, read_report_job
+    from app.schemas.report_jobs import ReportJobRequest
+
+    factory = pg_exec_factory
+    user, plan, _ = _seed_pg_plan(factory)
+    with factory.begin() as db:
+        job = create_report_job(ReportJobRequest(kind="planning", source_id=plan.id), user, db)
+    subprocess.run(
+        [sys.executable, "-m", "app.workers.report_worker", "--once"],
+        cwd=Path(__file__).resolve().parents[2] / "backend",
+        env={**os.environ, "DATABASE_URL": pg_test_url},
+        check=True,
+        timeout=30,
+    )
+    with factory() as db:
+        result = read_report_job(job.id, user, db)
+        assert result.status == "COMPLETED"
+        assert result.markdown and "# Planning report" in result.markdown
+
+
 def test_pg_concurrent_batch_preparation_and_idempotency(
     pg_exec_factory: sessionmaker[Session],
 ) -> None:

@@ -40,6 +40,7 @@ from app.services.planning_service import (
     reject_planning_proposal,
     upsert_capacity_settings,
 )
+from app.workers.planning_report import PlanningReport, build_planning_report
 
 router = APIRouter(prefix="/planning", tags=["planning"])
 
@@ -166,6 +167,19 @@ def get_proposal_endpoint(
         return get_planning_proposal(db, user=user, proposal_id=proposal_id)
     except PlanningNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/proposals/{proposal_id}/report", response_model=PlanningReport)
+def get_proposal_report(
+    proposal_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> PlanningReport:
+    try:
+        proposal = get_planning_proposal(db, user=user, proposal_id=proposal_id)
+    except PlanningNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return build_planning_report(proposal)
 
 
 @router.post(
