@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -68,6 +71,14 @@ def _clear_batch_lease(batch: PlanningExecutionBatch) -> None:
     batch.chunk_lease_expires_at = None
 
 
+@dataclass(frozen=True)
+class BoundedSubmission:
+    """Handle for a submitted tool invocation with idempotent single-release accounting."""
+
+    future: Future[dict[str, Any]]
+    release_once: Callable[[], None]
+
+
 class BoundedToolExecutor:
     """Shared bounded ThreadPoolExecutor with non-blocking outstanding-invocation cap.
 
@@ -101,26 +112,33 @@ class BoundedToolExecutor:
 
     def try_submit(
         self, fn: Callable[[dict[str, Any]], dict[str, Any]], args: dict[str, Any]
-    ) -> Future[dict[str, Any]] | None:
+    ) -> BoundedSubmission | None:
         if not self._semaphore.acquire(blocking=False):
             return None
         with self._lock:
             self._active_invocations += 1
+        released = False
+
+        def _release_once() -> None:
+            nonlocal released
+            with self._lock:
+                if released:
+                    return
+                released = True
+                self._active_invocations -= 1
+            self._semaphore.release()
 
         def _wrapped() -> dict[str, Any]:
             try:
                 return fn(args)
             finally:
-                with self._lock:
-                    self._active_invocations -= 1
-                self._semaphore.release()
+                _release_once()
 
         try:
-            return self._pool.submit(_wrapped)
+            fut = self._pool.submit(_wrapped)
+            return BoundedSubmission(future=fut, release_once=_release_once)
         except Exception:
-            with self._lock:
-                self._active_invocations -= 1
-            self._semaphore.release()
+            _release_once()
             raise
 
 
@@ -145,13 +163,14 @@ def invoke_registered_mock_tool(
     *,
     timeout_seconds: float = 5.0,
     executor: BoundedToolExecutor | None = None,
+    late_result_callback: Callable[[dict[str, Any] | None, str | None], None] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, bool]:
     """Execute a registered mock tool completely outside any database session or lock.
 
     Uses a shared BoundedToolExecutor so repeated timeouts cannot accumulate unbounded
     worker threads or queued invocations. Note: Python threads cannot be forcibly killed
-    if blocked in a synchronous call; lease fencing on Tx4b_finish prevents any
-    late-completing thread from persisting completion after timeout/recovery.
+    if blocked in a synchronous call; if a submitted invocation times out while still
+    running, `late_result_callback` (if provided) is invoked when the worker finishes.
 
     Returns (output_json, error_message, timed_out).
     """
@@ -167,8 +186,8 @@ def invoke_registered_mock_tool(
         return None, f"Tool '{tool_name}' exceeded {timeout_seconds}s timeout.", True
 
     active_executor = executor or _BOUNDED_TOOL_EXECUTOR
-    future = active_executor.try_submit(tool_fn, dict(args))
-    if future is None:
+    submission = active_executor.try_submit(tool_fn, dict(args))
+    if submission is None:
         return (
             None,
             (
@@ -177,11 +196,23 @@ def invoke_registered_mock_tool(
             ),
             False,
         )
+    future = submission.future
     try:
         output = future.result(timeout=timeout_seconds)
         return output, None, False
     except FuturesTimeoutError:
-        future.cancel()
+        if future.cancel():
+            submission.release_once()
+        elif late_result_callback is not None:
+
+            def _on_done(done_fut: Future[dict[str, Any]]) -> None:
+                try:
+                    late_out = done_fut.result()
+                    late_result_callback(late_out, None)
+                except Exception as exc:
+                    late_result_callback(None, str(exc))
+
+            future.add_done_callback(_on_done)
         return None, f"Tool '{tool_name}' exceeded {timeout_seconds}s timeout.", True
     except Exception as exc:
         return None, str(exc), False
@@ -1092,6 +1123,183 @@ def recover_expired_lease(
         db.close()
 
 
+def capture_late_tool_result(
+    session_factory: sessionmaker[Session],
+    *,
+    user_id: uuid.UUID,
+    batch_id: uuid.UUID,
+    dispatch: DispatchedStepContext,
+    tool_output: dict[str, Any] | None,
+    tool_error: str | None,
+) -> Literal["captured", "duplicate_idempotent"]:
+    """Durably capture a genuine late tool result on ExecutionRecord without mutating item/batch.
+
+    Lock order: planning_execution_items -> execution_records (FOR UPDATE on PG).
+    Never overwrites a recovered/superseded PlanningExecutionItem, Workflow, PlanStep,
+    or PlanningExecutionBatch. Duplicate identical delivery is idempotent; conflicting
+    delivery or delivery after a newer retry batch/settlement fails closed.
+    """
+    if tool_output is not None and not isinstance(tool_output, dict):
+        raise ExecutionValidationError("Late tool_output must be a JSON object when provided.")
+    if tool_output is None and tool_error is None:
+        raise ExecutionValidationError("Late result requires either tool_output or tool_error.")
+
+    db = session_factory()
+    try:
+        item_stmt = select(PlanningExecutionItem).where(
+            PlanningExecutionItem.id == dispatch.item_id,
+            PlanningExecutionItem.batch_id == batch_id,
+            PlanningExecutionItem.user_id == user_id,
+        )
+        if _is_pg(db):
+            item_stmt = item_stmt.with_for_update()
+        item = db.scalar(item_stmt)
+        if item is None or item.workflow_id != dispatch.workflow_id:
+            raise ExecutionConflictError(
+                "Late result rejected: execution item/workflow mismatch."
+            )
+
+        er_stmt = select(ExecutionRecord).where(
+            ExecutionRecord.id == dispatch.execution_record_id
+        )
+        if _is_pg(db):
+            er_stmt = er_stmt.with_for_update()
+        er = db.scalar(er_stmt)
+        if (
+            er is None
+            or er.id != dispatch.execution_record_id
+            or er.workflow_id != dispatch.workflow_id
+            or er.plan_id != dispatch.plan_id
+            or er.plan_step_id != dispatch.plan_step_id
+            or er.tool_name != dispatch.tool_name
+            or er.attempt_number != dispatch.attempt_number
+            or er.idempotency_key != dispatch.idempotency_key
+            or er.input_payload_hash != dispatch.input_payload_hash
+        ):
+            raise ExecutionConflictError(
+                "Late result rejected: ExecutionRecord 8-field identity mismatch."
+            )
+
+        newer_retry = db.scalar(
+            select(PlanningExecutionItem.id).where(
+                PlanningExecutionItem.retried_from_item_id == item.id
+            )
+        )
+        if newer_retry is not None:
+            raise ExecutionConflictError(
+                "Late result rejected: a newer retry batch already exists for this item."
+            )
+
+        if er.status == "succeeded":
+            if tool_error is None and er.output_json == tool_output:
+                db.rollback()
+                return "duplicate_idempotent"
+            raise ExecutionConflictError(
+                "Conflicting late tool result for already-succeeded ExecutionRecord."
+            )
+        if (
+            er.status == "failed"
+            and er.finished_at is not None
+            and er.output_json is None
+            and er.error_message is not None
+            and not er.error_message.startswith("Bounded tool worker capacity exhausted")
+        ):
+            if tool_output is None and er.error_message == tool_error:
+                db.rollback()
+                return "duplicate_idempotent"
+            raise ExecutionConflictError(
+                "Conflicting late tool result for already-failed ExecutionRecord."
+            )
+
+        if item.execution_status in ("VERIFIED", "RECONCILED", "CANCELLED") or (
+            item.resolution_outcome in ("CONFIRMED_EXECUTED", "CONFIRMED_NOT_EXECUTED")
+        ):
+            raise ExecutionConflictError(
+                f"Late result rejected: item already settled ({item.execution_status})."
+            )
+
+        if er.status not in ("started", "timed_out"):
+            raise ExecutionConflictError(
+                f"Cannot capture late result for ExecutionRecord in status '{er.status}'."
+            )
+
+        now = datetime.now(UTC)
+        if tool_error is None and tool_output is not None:
+            er.status = "succeeded"
+            er.output_json = tool_output
+            er.error_message = None
+            er.finished_at = now
+            er.verification_status = None
+            output_hash = hashlib.sha256(
+                json.dumps(tool_output, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            audit_meta: dict[str, Any] = {
+                "item_id": str(item.id),
+                "batch_id": str(batch_id),
+                "workflow_id": str(dispatch.workflow_id),
+                "attempt_number": dispatch.attempt_number,
+                "idempotency_key": dispatch.idempotency_key,
+                "output_hash": output_hash,
+                "status": "succeeded",
+            }
+        else:
+            er.status = "failed"
+            er.output_json = None
+            er.error_message = tool_error or "Late tool invocation failed without usable output."
+            er.finished_at = now
+            er.verification_status = None
+            audit_meta = {
+                "item_id": str(item.id),
+                "batch_id": str(batch_id),
+                "workflow_id": str(dispatch.workflow_id),
+                "attempt_number": dispatch.attempt_number,
+                "idempotency_key": dispatch.idempotency_key,
+                "status": "failed",
+                "error": er.error_message,
+            }
+
+        record_audit_event(
+            db,
+            actor_id=user_id,
+            event_type="planning_execution.late_result_captured",
+            entity_type="execution_record",
+            entity_id=er.id,
+            metadata=audit_meta,
+        )
+        db.commit()
+        return "captured"
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _ver_evidence_matches(
+    ver: VerificationRecord,
+    *,
+    er_id: uuid.UUID,
+    workflow_id: uuid.UUID,
+    plan_id: uuid.UUID,
+    step_id: uuid.UUID,
+    tool_name: str,
+    attempt_number: int,
+    expected_idem_key: str,
+    expected_payload_hash: str,
+) -> bool:
+    ev = ver.evidence_json if isinstance(ver.evidence_json, dict) else {}
+    return (
+        ev.get("execution_record_id") == str(er_id)
+        and ev.get("workflow_id") == str(workflow_id)
+        and ev.get("plan_id") == str(plan_id)
+        and ev.get("plan_step_id") == str(step_id)
+        and ev.get("tool_name") == tool_name
+        and ev.get("attempt_number") == attempt_number
+        and ev.get("idempotency_key") == expected_idem_key
+        and ev.get("input_payload_hash") == expected_payload_hash
+    )
+
+
 def resolve_uncertain_item(
     db: Session,
     *,
@@ -1209,10 +1417,6 @@ def resolve_uncertain_item(
                 "adapter tied to the idempotency key, which is not implemented in Stage 2."
             )
 
-        if verification_passed is None:
-            raise ExecutionValidationError(
-                "CONFIRMED_EXECUTED requires explicit verification_passed."
-            )
         raw_er_id = evidence_json.get("execution_record_id")
         if not isinstance(raw_er_id, str):
             raise ExecutionValidationError(
@@ -1258,26 +1462,33 @@ def resolve_uncertain_item(
                 "(status='succeeded' with persisted output_json)."
             )
 
-        def _ver_evidence_matches(ver: VerificationRecord) -> bool:
-            ev = ver.evidence_json if isinstance(ver.evidence_json, dict) else {}
-            return (
-                ev.get("execution_record_id") == str(er.id)
-                and ev.get("workflow_id") == str(workflow.id)
-                and ev.get("plan_id") == str(exec_plan.id)
-                and ev.get("plan_step_id") == str(step.id)
-                and ev.get("tool_name") == step.tool_name
-                and ev.get("attempt_number") == item.attempt_number
-                and ev.get("idempotency_key") == expected_idem_key
-                and ev.get("input_payload_hash") == expected_payload_hash
+        execution_binding = {
+            "execution_record_id": str(er.id),
+            "workflow_id": str(workflow.id),
+            "plan_id": str(exec_plan.id),
+            "plan_step_id": str(step.id),
+            "attempt_number": item.attempt_number,
+            "idempotency_key": expected_idem_key,
+            "input_payload_hash": expected_payload_hash,
+            "tool_name": step.tool_name,
+        }
+        det_passed, det_evidence, det_failure = _verify_registered_tool_output(
+            tool_name=step.tool_name,
+            tool_args=dict(step.tool_args_json or {}),
+            tool_output=er.output_json,
+            expected_output=step.expected_output,
+            verification_criteria=step.verification_criteria,
+            execution_binding=execution_binding,
+        )
+        if verification_passed is not None and verification_passed is not det_passed:
+            raise ExecutionValidationError(
+                "Caller-supplied verification_passed contradicts deterministic tool "
+                "verification of persisted ExecutionRecord output."
             )
+        effective_passed = det_passed
 
-        if verification_passed:
-            raw_ver_id = evidence_json.get("verification_record_id")
-            if not isinstance(raw_ver_id, str):
-                raise ExecutionValidationError(
-                    "CONFIRMED_EXECUTED with verification_passed=True requires "
-                    "verification_record_id."
-                )
+        raw_ver_id = evidence_json.get("verification_record_id")
+        if isinstance(raw_ver_id, str):
             try:
                 ver_uuid = uuid.UUID(raw_ver_id)
             except ValueError as exc:
@@ -1285,19 +1496,73 @@ def resolve_uncertain_item(
                     "Invalid verification_record_id UUID."
                 ) from exc
             ver = db.get(VerificationRecord, ver_uuid)
+            expected_ver_status = "passed" if effective_passed else "failed"
             if (
                 ver is None
                 or ver.workflow_id != workflow.id
                 or ver.plan_step_id != step.id
-                or ver.status != "passed"
+                or ver.status != expected_ver_status
                 or _as_utc(ver.verified_at) < _as_utc(er.started_at)
                 or str(ver.id) not in proof_ref
-                or not _ver_evidence_matches(ver)
+                or not _ver_evidence_matches(
+                    ver,
+                    er_id=er.id,
+                    workflow_id=workflow.id,
+                    plan_id=exec_plan.id,
+                    step_id=step.id,
+                    tool_name=step.tool_name,
+                    attempt_number=item.attempt_number,
+                    expected_idem_key=expected_idem_key,
+                    expected_payload_hash=expected_payload_hash,
+                )
             ):
                 raise ExecutionValidationError(
-                    "Authoritative VerificationRecord does not bind to exact execution record "
-                    "and attempt."
+                    "Authoritative VerificationRecord does not bind to exact execution record, "
+                    "attempt, and deterministic verification outcome."
                 )
+        else:
+            existing_ver = db.scalar(
+                select(VerificationRecord)
+                .where(
+                    VerificationRecord.workflow_id == workflow.id,
+                    VerificationRecord.plan_step_id == step.id,
+                )
+                .order_by(VerificationRecord.verified_at.desc())
+                .limit(1)
+            )
+            if existing_ver is not None and (
+                isinstance(existing_ver.evidence_json, dict)
+                and existing_ver.evidence_json.get("execution_record_id") == str(er.id)
+            ):
+                expected_ver_status = "passed" if effective_passed else "failed"
+                if existing_ver.status != expected_ver_status or not _ver_evidence_matches(
+                    existing_ver,
+                    er_id=er.id,
+                    workflow_id=workflow.id,
+                    plan_id=exec_plan.id,
+                    step_id=step.id,
+                    tool_name=step.tool_name,
+                    attempt_number=item.attempt_number,
+                    expected_idem_key=expected_idem_key,
+                    expected_payload_hash=expected_payload_hash,
+                ):
+                    raise ExecutionValidationError(
+                        "Existing VerificationRecord contradicts deterministic verification."
+                    )
+            else:
+                db.add(
+                    VerificationRecord(
+                        workflow_id=workflow.id,
+                        plan_step_id=step.id,
+                        expected_result=step.expected_output,
+                        actual_result=json.dumps(er.output_json, sort_keys=True),
+                        status="passed" if effective_passed else "failed",
+                        evidence_json=det_evidence,
+                        failure_explanation=det_failure,
+                    )
+                )
+
+        if effective_passed:
             er.verification_status = "passed"
             er.finished_at = er.finished_at or now
             step.status = "verified"
@@ -1326,50 +1591,6 @@ def resolve_uncertain_item(
                     reason="Confirmed late execution settled.",
                 )
         else:
-            raw_ver_id = evidence_json.get("verification_record_id")
-            if isinstance(raw_ver_id, str):
-                try:
-                    ver_uuid = uuid.UUID(raw_ver_id)
-                except ValueError as exc:
-                    raise ExecutionValidationError(
-                        "Invalid verification_record_id UUID."
-                    ) from exc
-                ver = db.get(VerificationRecord, ver_uuid)
-                if (
-                    ver is None
-                    or ver.workflow_id != workflow.id
-                    or ver.plan_step_id != step.id
-                    or ver.status != "failed"
-                    or _as_utc(ver.verified_at) < _as_utc(er.started_at)
-                    or str(ver.id) not in proof_ref
-                    or not _ver_evidence_matches(ver)
-                ):
-                    raise ExecutionValidationError(
-                        "Authoritative VerificationRecord does not bind to exact execution "
-                        "record and attempt."
-                    )
-            else:
-                db.add(
-                    VerificationRecord(
-                        workflow_id=workflow.id,
-                        plan_step_id=step.id,
-                        expected_result=step.expected_output,
-                        actual_result=json.dumps(er.output_json, sort_keys=True),
-                        status="failed",
-                        evidence_json={
-                            "execution_record_id": str(er.id),
-                            "workflow_id": str(workflow.id),
-                            "plan_id": str(exec_plan.id),
-                            "plan_step_id": str(step.id),
-                            "tool_name": step.tool_name,
-                            "attempt_number": item.attempt_number,
-                            "idempotency_key": expected_idem_key,
-                            "input_payload_hash": expected_payload_hash,
-                            "resolution_outcome": "CONFIRMED_EXECUTED",
-                        },
-                        failure_explanation="Confirmed executed late result failed verification.",
-                    )
-                )
             er.verification_status = "failed"
             er.finished_at = er.finished_at or now
             step.status = "failed"
@@ -1380,7 +1601,7 @@ def resolve_uncertain_item(
                     workflow,
                     WorkflowState.FAILED,
                     event_type="workflow.failed",
-                    reason="Confirmed late execution failed verification.",
+                    reason="Confirmed late execution failed deterministic verification.",
                 )
 
     prev = db.scalar(
@@ -1428,7 +1649,7 @@ def resolve_uncertain_item(
     elif resolution_outcome == "CONFIRMED_EXECUTED":
         item.execution_outcome = "EXECUTED"
         item.retry_eligible = False
-        if verification_passed:
+        if effective_passed:
             item.execution_status = "VERIFIED"
             item.verification_outcome = "PASSED"
         else:
@@ -1493,22 +1714,58 @@ def run_execution_chunk(
             chunk_token=chunk_token,
             runner_id=runner_id,
         )
+        settled_event = threading.Event()
+
+        def _on_late_result(
+            late_out: dict[str, Any] | None,
+            late_err: str | None,
+            *,
+            _dispatch: DispatchedStepContext = dispatch,
+            _settled: threading.Event = settled_event,
+        ) -> None:
+            _settled.wait(timeout=2.0)
+            with contextlib.suppress(ExecutionConflictError):
+                capture_late_tool_result(
+                    session_factory,
+                    user_id=user.id,
+                    batch_id=batch_id,
+                    dispatch=_dispatch,
+                    tool_output=late_out,
+                    tool_error=late_err,
+                )
+
         output, err, timed_out = invoke_registered_mock_tool(
             dispatch.tool_name,
             dispatch.tool_args,
             timeout_seconds=timeout_seconds,
+            late_result_callback=_on_late_result,
         )
-        finish_state = finish_dispatched_item(
-            session_factory,
-            user=user,
-            batch_id=batch_id,
-            dispatch=dispatch,
-            chunk_token=chunk_token,
-            runner_id=runner_id,
-            tool_output=output,
-            tool_error=err,
-            timed_out=timed_out,
-        )
+        try:
+            finish_state = finish_dispatched_item(
+                session_factory,
+                user=user,
+                batch_id=batch_id,
+                dispatch=dispatch,
+                chunk_token=chunk_token,
+                runner_id=runner_id,
+                tool_output=output,
+                tool_error=err,
+                timed_out=timed_out,
+            )
+        finally:
+            settled_event.set()
+        if finish_state == "fenced_expired" and not timed_out and (
+            output is not None or err is not None
+        ):
+            with contextlib.suppress(ExecutionConflictError):
+                capture_late_tool_result(
+                    session_factory,
+                    user_id=user.id,
+                    batch_id=batch_id,
+                    dispatch=dispatch,
+                    tool_output=output,
+                    tool_error=err,
+                )
         outcomes.append((item_id, finish_state))
         if finish_state == "fenced_expired":
             fenced_out = True

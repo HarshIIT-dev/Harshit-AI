@@ -761,3 +761,192 @@ def test_pg_stage22_atomic_settlement_and_rollback_on_failure(
         assert vr_ok is not None and vr_ok.status == "failed"
         assert vr_ok.evidence_json.get("execution_record_id") == str(dispatch.execution_record_id)
         assert len(res_ok) == 1 and res_ok[0].resolution_outcome == "CONFIRMED_EXECUTED"
+
+
+def test_pg_stage23_genuine_late_result_capture_and_reconciliation(
+    pg_exec_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Section 4A: Real tool exceeds timeout, finishes later, captured & reconciled on PG16."""
+    import time
+
+    from app.db.models import AuditEvent
+    from app.orchestration.executor import _MOCK_TOOL_REGISTRY
+
+    orig_search = _MOCK_TOOL_REGISTRY["research.mock_search"]
+    gate = threading.Event()
+
+    def _delayed_real_search(args: dict[str, object]) -> dict[str, object]:
+        gate.wait(timeout=3.0)
+        return orig_search(args)
+
+    monkeypatch.setitem(_MOCK_TOOL_REGISTRY, "research.mock_search", _delayed_real_search)
+
+    user, plan, items = _seed_pg_plan(pg_exec_factory, num_items=1, suffix="s23-late")
+    with pg_exec_factory() as db:
+        batch = prepare_execution_batch(
+            db,
+            user=user,
+            proposal_id=plan.id,
+            idempotency_key="pg-s23-late",
+            item_specs={items[0].id: ExecutionStepSpec(tool_args={"query": "genuine-late"})},
+        )
+        db.commit()
+
+    # Chunk times out on tool -> OUTCOME_UNCERTAIN, ExecutionRecord(status='timed_out')
+    res = run_execution_chunk(
+        pg_exec_factory,
+        user=user,
+        batch_id=batch.id,
+        runner_id="r-late",
+        timeout_seconds=0.1,
+    )
+    assert len(res.item_outcomes) == 1
+    item_id, outcome = res.item_outcomes[0]
+    assert outcome == "uncertain"
+    assert res.batch_status == "RUNNING"
+
+    # Unblock the real worker thread so it completes and triggers late_result_callback
+    gate.set()
+
+    er_id: uuid.UUID | None = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with pg_exec_factory() as db:
+            it = db.get(PlanningExecutionItem, item_id)
+            assert it is not None and it.workflow_id is not None
+            er = db.scalar(
+                select(ExecutionRecord).where(ExecutionRecord.workflow_id == it.workflow_id)
+            )
+            if er is not None and er.status == "succeeded":
+                er_id = er.id
+                break
+        time.sleep(0.05)
+
+    assert er_id is not None, "Late worker result was not captured on ExecutionRecord."
+
+    # Before reconciliation, item MUST still be OUTCOME_UNCERTAIN and workflow RUNNING
+    with pg_exec_factory() as db:
+        it = db.get(PlanningExecutionItem, item_id)
+        assert it is not None and it.execution_status == "OUTCOME_UNCERTAIN"
+        assert it.workflow_id is not None
+        wf = db.get(Workflow, it.workflow_id)
+        assert wf is not None and wf.state == "RUNNING"
+        step = db.scalar(
+            select(PlanStep).join(
+                ExecutionRecord, ExecutionRecord.plan_step_id == PlanStep.id
+            ).where(ExecutionRecord.id == er_id)
+        )
+        er = db.get(ExecutionRecord, er_id)
+        assert step is not None and er is not None and er.plan_id is not None
+        assert er.verification_status is None
+        assert (
+            db.scalar(
+                select(AuditEvent).where(
+                    AuditEvent.event_type == "planning_execution.late_result_captured",
+                    AuditEvent.entity_id == str(er.id),
+                )
+            )
+            is not None
+        )
+
+        # Reconcile via real service path WITHOUT caller verification_passed
+        resolve_uncertain_item(
+            db,
+            user=user,
+            batch_id=batch.id,
+            item_id=item_id,
+            resolution_outcome="CONFIRMED_EXECUTED",
+            evidence_type="late_worker_capture",
+            proof_ref=f"wf:{wf.id};er:{er.id}",
+            evidence_json={
+                "execution_record_id": str(er.id),
+                "workflow_id": str(wf.id),
+                "plan_id": str(er.plan_id),
+                "plan_step_id": str(step.id),
+                "tool_name": er.tool_name,
+                "attempt_number": er.attempt_number,
+                "idempotency_key": er.idempotency_key,
+                "input_payload_hash": er.input_payload_hash,
+            },
+        )
+        db.commit()
+
+    # Verify all 7 tables settled consistently
+    with pg_exec_factory() as db:
+        it_f = db.get(PlanningExecutionItem, item_id)
+        assert it_f is not None and it_f.workflow_id is not None
+        wf_f = db.get(Workflow, it_f.workflow_id)
+        er_f = db.get(ExecutionRecord, er_id)
+        step_f = db.get(PlanStep, er_f.plan_step_id) if er_f else None
+        vr_f = db.scalar(
+            select(VerificationRecord).where(VerificationRecord.workflow_id == it_f.workflow_id)
+        )
+        res_f = db.scalar(
+            select(PlanningExecutionResolution).where(
+                PlanningExecutionResolution.execution_item_id == item_id
+            )
+        )
+        b_f = db.get(PlanningExecutionBatch, batch.id)
+
+        assert it_f.execution_status == "VERIFIED"
+        assert it_f.execution_outcome == "EXECUTED"
+        assert it_f.verification_outcome == "PASSED"
+        assert it_f.retry_eligible is False
+        assert wf_f is not None and wf_f.state == "SUCCEEDED"
+        assert step_f is not None and step_f.status == "verified"
+        assert er_f is not None and er_f.status == "succeeded" and er_f.verification_status == "passed"
+        assert vr_f is not None and vr_f.status == "passed"
+        assert vr_f.evidence_json.get("execution_record_id") == str(er_id)
+        assert vr_f.evidence_json.get("criteria_evaluated_scope") == "fixed_tool_contract_only"
+        assert res_f is not None and res_f.resolution_outcome == "CONFIRMED_EXECUTED"
+        assert b_f is not None and b_f.status == "SUCCEEDED"
+
+
+def test_pg_stage23_worker_completion_after_lease_expiry_captures_without_overwriting(
+    pg_exec_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker finishes normally after lease expired & recovery ran: captured, not overwritten."""
+    from app.orchestration.executor import _MOCK_TOOL_REGISTRY
+
+    orig_search = _MOCK_TOOL_REGISTRY["research.mock_search"]
+
+    user, plan, items = _seed_pg_plan(pg_exec_factory, num_items=1, suffix="s23-fenced")
+    with pg_exec_factory() as db:
+        batch = prepare_execution_batch(
+            db,
+            user=user,
+            proposal_id=plan.id,
+            idempotency_key="pg-s23-fenced",
+            item_specs={items[0].id: ExecutionStepSpec(tool_args={"query": "fenced-late"})},
+        )
+        db.commit()
+
+    def _expire_and_recover_during_tool(args: dict[str, object]) -> dict[str, object]:
+        with pg_exec_factory() as db:
+            b = db.get(PlanningExecutionBatch, batch.id)
+            assert b is not None
+            b.chunk_lease_acquired_at = datetime.now(UTC) - timedelta(seconds=65)
+            b.chunk_lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+            db.commit()
+        recover_expired_lease(pg_exec_factory, user=user, batch_id=batch.id)
+        return orig_search(args)
+
+    monkeypatch.setitem(_MOCK_TOOL_REGISTRY, "research.mock_search", _expire_and_recover_during_tool)
+
+    res = run_execution_chunk(
+        pg_exec_factory, user=user, batch_id=batch.id, runner_id="r-fenced", timeout_seconds=5.0
+    )
+    assert res.fenced_out is True
+    assert res.item_outcomes[0][1] == "fenced_expired"
+    item_id = res.item_outcomes[0][0]
+
+    with pg_exec_factory() as db:
+        it = db.get(PlanningExecutionItem, item_id)
+        assert it is not None
+        assert it.execution_status == "OUTCOME_UNCERTAIN"
+        assert it.retry_eligible is False
+        er = db.scalar(select(ExecutionRecord).where(ExecutionRecord.workflow_id == it.workflow_id))
+        assert er is not None and er.status == "succeeded" and er.verification_status is None
+        assert isinstance(er.output_json, dict) and er.output_json.get("query") == "fenced-late"

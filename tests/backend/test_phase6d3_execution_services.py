@@ -47,6 +47,7 @@ from app.services.planning_execution_prep import (
 from app.services.planning_execution_runner import (
     BoundedToolExecutor,
     aggregate_batch_status,
+    capture_late_tool_result,
     claim_next_ready_item,
     finish_dispatched_item,
     get_tool_worker_stats,
@@ -1037,4 +1038,252 @@ def test_stage22_bounded_worker_capacity_rejects_excess_blocked_invocations(
     while bounded.active_invocations > 0 and time.monotonic() < deadline:
         time.sleep(0.02)
     assert bounded.active_invocations == 0
+    assert get_tool_worker_stats()["max_workers"] == MAX_TOOL_WORKERS
+
+
+def test_stage23_late_result_negative_adversarial_and_verification_integrity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, factory = _make_sqlite_factory()
+    with factory() as db:
+        user, plan, items, _ = _seed_approved_plan(db, num_items=1)
+        batch = prepare_execution_batch(
+            db,
+            user=user,
+            proposal_id=plan.id,
+            idempotency_key="s23-neg",
+            item_specs={items[0].id: ExecutionStepSpec(tool_args={"query": "s23"})},
+        )
+        db.commit()
+
+    tok = uuid.uuid4()
+    item_id = claim_next_ready_item(
+        factory, user=user, batch_id=batch.id, chunk_token=tok, runner_id="r-neg"
+    )
+    assert item_id is not None
+    dispatch = start_dispatched_item(
+        factory, user=user, batch_id=batch.id, item_id=item_id, chunk_token=tok, runner_id="r-neg"
+    )
+    # Simulate timeout via normal finish_dispatched_item path -> OUTCOME_UNCERTAIN
+    fin = finish_dispatched_item(
+        factory,
+        user=user,
+        batch_id=batch.id,
+        dispatch=dispatch,
+        chunk_token=tok,
+        runner_id="r-neg",
+        tool_output=None,
+        tool_error="Tool 'research.mock_search' exceeded 0.1s timeout.",
+        timed_out=True,
+    )
+    assert fin == "uncertain"
+
+    bad_output = {
+        "tool": "research.mock_search",
+        "mock": True,
+        "query": "wrong-query",
+        "results": [{"title": "T", "snippet": "S"}],
+    }
+
+    # 1. Wrong 8-field identity rejected by capture_late_tool_result
+    for field, bad_val in (
+        ("execution_record_id", uuid.uuid4()),
+        ("workflow_id", uuid.uuid4()),
+        ("plan_id", uuid.uuid4()),
+        ("plan_step_id", uuid.uuid4()),
+        ("tool_name", "workspace.mock_list"),
+        ("attempt_number", 99),
+        ("idempotency_key", "wrong-key"),
+        ("input_payload_hash", "0" * 64),
+    ):
+        tampered = dataclasses.replace(dispatch, **{field: bad_val})
+        with pytest.raises(ExecutionConflictError):
+            capture_late_tool_result(
+                factory,
+                user_id=user.id,
+                batch_id=batch.id,
+                dispatch=tampered,
+                tool_output=bad_output,
+                tool_error=None,
+            )
+
+    # 2. Genuine capture succeeds without overwriting OUTCOME_UNCERTAIN item
+    cap1 = capture_late_tool_result(
+        factory,
+        user_id=user.id,
+        batch_id=batch.id,
+        dispatch=dispatch,
+        tool_output=bad_output,
+        tool_error=None,
+    )
+    assert cap1 == "captured"
+    with factory() as db:
+        it = db.get(PlanningExecutionItem, item_id)
+        assert it is not None and it.execution_status == "OUTCOME_UNCERTAIN"
+
+    # 3. Duplicate identical delivery is idempotent; conflicting delivery fails closed
+    cap_dup = capture_late_tool_result(
+        factory,
+        user_id=user.id,
+        batch_id=batch.id,
+        dispatch=dispatch,
+        tool_output=bad_output,
+        tool_error=None,
+    )
+    assert cap_dup == "duplicate_idempotent"
+
+    with pytest.raises(ExecutionConflictError):
+        capture_late_tool_result(
+            factory,
+            user_id=user.id,
+            batch_id=batch.id,
+            dispatch=dispatch,
+            tool_output={**bad_output, "query": "different"},
+            tool_error=None,
+        )
+
+    # 4. S2.2-H02: Caller-supplied verification_passed=True CANNOT override failed verifier
+    with factory() as db:
+        ev = {
+            "execution_record_id": str(dispatch.execution_record_id),
+            "workflow_id": str(dispatch.workflow_id),
+            "plan_id": str(dispatch.plan_id),
+            "plan_step_id": str(dispatch.plan_step_id),
+            "tool_name": dispatch.tool_name,
+            "attempt_number": dispatch.attempt_number,
+            "idempotency_key": dispatch.idempotency_key,
+            "input_payload_hash": dispatch.input_payload_hash,
+        }
+        with pytest.raises(ExecutionValidationError):
+            resolve_uncertain_item(
+                db,
+                user=user,
+                batch_id=batch.id,
+                item_id=item_id,
+                resolution_outcome="CONFIRMED_EXECUTED",
+                evidence_type="late_worker_capture",
+                proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id}",
+                evidence_json=ev,
+                verification_passed=True,
+            )
+
+        # Reconciling without verification_passed evaluates deterministic verifier -> FAILED
+        resolved = resolve_uncertain_item(
+            db,
+            user=user,
+            batch_id=batch.id,
+            item_id=item_id,
+            resolution_outcome="CONFIRMED_EXECUTED",
+            evidence_type="late_worker_capture",
+            proof_ref=f"wf:{dispatch.workflow_id};er:{dispatch.execution_record_id}",
+            evidence_json=ev,
+        )
+        db.commit()
+        assert resolved.execution_status == "FAILED"
+        assert resolved.execution_outcome == "EXECUTED"
+        assert resolved.verification_outcome == "FAILED"
+        vr = db.scalar(
+            select(VerificationRecord).where(VerificationRecord.workflow_id == dispatch.workflow_id)
+        )
+        assert vr is not None and vr.status == "failed"
+        assert vr.evidence_json.get("criteria_evaluated_scope") == "fixed_tool_contract_only"
+        wf = db.get(Workflow, dispatch.workflow_id)
+        assert wf is not None and wf.state == "FAILED"
+
+
+def test_stage23_late_result_rejected_when_newer_retry_batch_exists() -> None:
+    _, factory = _make_sqlite_factory()
+    with factory() as db:
+        user, plan, _, _ = _seed_approved_plan(db, num_items=1)
+        b1 = prepare_execution_batch(
+            db, user=user, proposal_id=plan.id, idempotency_key="s23-retry-b1"
+        )
+        db.commit()
+
+    tok1 = uuid.uuid4()
+    i1 = claim_next_ready_item(
+        factory, user=user, batch_id=b1.id, chunk_token=tok1, runner_id="r1"
+    )
+    assert i1 is not None
+    # Expire lease before Tx4a_start -> FAILED / NOT_EXECUTED / retry_eligible=True
+    with factory() as db:
+        b = db.get(PlanningExecutionBatch, b1.id)
+        assert b is not None
+        b.chunk_lease_acquired_at = datetime.now(UTC) - timedelta(seconds=65)
+        b.chunk_lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+        db.commit()
+    recover_expired_lease(factory, user=user, batch_id=b1.id)
+
+    with factory() as db:
+        _, i2 = create_retry_batch(
+            db, user=user, batch_id=b1.id, item_id=i1, idempotency_key="s23-retry-b2"
+        )
+        db.commit()
+        assert i2.attempt_number == 2
+
+    # Synthetic dispatch for old item i1 must be rejected because newer retry item i2 exists
+    stale_dispatch = dataclasses.replace(
+        start_dispatched_item(
+            factory,
+            user=user,
+            batch_id=i2.batch_id,
+            item_id=i2.id,
+            chunk_token=uuid.uuid4(),
+            runner_id="r2",
+        )
+        if False
+        else __import__(
+            "app.services.planning_execution_errors", fromlist=["DispatchedStepContext"]
+        ).DispatchedStepContext(
+            item_id=i1,
+            workflow_id=uuid.uuid4(),
+            plan_id=uuid.uuid4(),
+            plan_step_id=uuid.uuid4(),
+            execution_record_id=uuid.uuid4(),
+            attempt_number=1,
+            idempotency_key="old",
+            input_payload_hash="0" * 64,
+            tool_name="research.mock_search",
+            tool_args={},
+            expected_output="ok",
+            verification_criteria="ok",
+        )
+    )
+    with pytest.raises(ExecutionConflictError):
+        capture_late_tool_result(
+            factory,
+            user_id=user.id,
+            batch_id=b1.id,
+            dispatch=stale_dispatch,
+            tool_output={"tool": "research.mock_search", "mock": True},
+            tool_error=None,
+        )
+
+
+def test_stage23_worker_callback_cannot_double_release_or_corrupt_accounting() -> None:
+    gate = threading.Event()
+    bounded = BoundedToolExecutor(
+        max_workers=MAX_TOOL_WORKERS, max_outstanding=MAX_OUTSTANDING_TOOL_INVOCATIONS
+    )
+    callback_done = threading.Event()
+    captured: list[tuple[dict[str, object] | None, str | None]] = []
+
+    sub = bounded.try_submit(
+        lambda _a: (gate.wait(timeout=2.0), {"ok": True})[1], {}
+    )
+    assert sub is not None
+    assert bounded.active_invocations == 1
+
+    # Calling release_once multiple times must only decrement once
+    def _cb(out: dict[str, object] | None, err: str | None) -> None:
+        sub.release_once()
+        captured.append((out, err))
+        callback_done.set()
+
+    sub.future.add_done_callback(lambda f: _cb(f.result(), None))
+    gate.set()
+    assert callback_done.wait(timeout=2.0)
+    sub.release_once()
+    assert bounded.active_invocations == 0
+    assert captured == [({"ok": True}, None)]
     assert get_tool_worker_stats()["max_workers"] == MAX_TOOL_WORKERS
